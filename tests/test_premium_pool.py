@@ -1,0 +1,260 @@
+import importlib
+import logging
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack, closing
+from datetime import date, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from telethon.errors import FrozenMethodInvalidError
+from telethon.tl.functions.help import GetAppConfigRequest
+from telethon.tl.functions.updates import GetStateRequest
+from telethon.tl.types import JsonNumber, JsonObject, JsonObjectValue, User
+
+import clients
+import session_locks
+
+
+class ConnectedAccount:
+    def __init__(self):
+        self.premium = True
+        self.frozen = False
+        self.profile_error = None
+        self.freeze_error = None
+        self.connected = True
+
+    def is_connected(self):
+        return self.connected
+
+    async def connect(self):
+        self.connected = True
+
+    async def is_user_authorized(self):
+        return True
+
+    async def disconnect(self):
+        self.connected = False
+
+    async def get_me(self):
+        if self.profile_error:
+            raise self.profile_error
+        return User(id=1, premium=self.premium)
+
+    async def __call__(self, request):
+        if isinstance(request, GetStateRequest):
+            return None
+        if isinstance(request, GetAppConfigRequest):
+            if self.freeze_error:
+                raise self.freeze_error
+            fields = [JsonObjectValue("freeze_since_date", JsonNumber(1))] if self.frozen else []
+            return SimpleNamespace(config=JsonObject(fields))
+        raise AssertionError(type(request))
+
+
+class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = cls.enterClassContext(tempfile.TemporaryDirectory())
+        cls.base = Path(directory)
+        client = cls.base / "clients" / "test_client"
+        client.mkdir(parents=True)
+        with (
+            patch.object(clients, "ROOT_DIR", cls.base),
+            patch.object(clients, "CLIENTS_DIR", client.parent),
+            patch.object(clients, "client_arg", return_value=client.name),
+            patch.object(sys, "excepthook"),
+        ):
+            cls.broadcast = importlib.import_module("broadcast")
+        cls.configured_no_premium_dir = cls.broadcast.NO_PREMIUM_DIR
+        handler = cls.broadcast._file_handler
+        logging.getLogger().removeHandler(handler)
+        cls.broadcast._crash_log.removeHandler(handler)
+        handler.close()
+
+    def setUp(self):
+        b = self.broadcast
+        temp = self.enterContext(tempfile.TemporaryDirectory(dir=self.base))
+        base = Path(temp)
+        sessions = base / "sessions"
+        sessions.mkdir()
+        self.session = sessions / "account.session"
+        self.session.write_bytes(b"test session")
+        self.target = base / "no_premium_sessions" / self.session.name
+        self.bin = base / "recycle_bin"
+        self.bin.mkdir()
+        self.enterContext(patch.object(b, "recycle_files", self.recycle, create=True))
+        self.enterContext(patch.multiple(
+            b,
+            SESSIONS_DIR=sessions,
+            NO_PREMIUM_DIR=self.target.parent,
+            **{name: base / getattr(b, name).name for name in vars(b) if name.endswith("_PATH")},
+            PHOTOS_DIR=base / "photos",
+            REPORTS_DIR=base / "reports",
+        ))
+        self.enterContext(patch.object(session_locks, "LOCK_DIR", base / "locks"))
+        self.alerts = self.enterContext(patch.object(b, "alert_pool_events", new_callable=AsyncMock))
+        self.client = ConnectedAccount()
+        self.name = str(self.session.with_suffix(""))
+        locks = self.enterContext(ExitStack())
+        locks.enter_context(session_locks.session_path_lock(self.session))
+        self.locks = locks
+        self.pool = {self.name: {
+            "session_name": self.name, "client": self.client, "proxy": None, "session_lock": locks,
+        }}
+
+    def test_no_premium_folder_is_shared_at_project_root(self):
+        self.assertEqual(self.configured_no_premium_dir, self.base / "no_premium_sessions")
+
+    def recycle(self, paths):
+        self.assertFalse(self.client.connected)
+        for path in paths:
+            path.replace(self.bin / path.name)
+
+    async def test_moves_session_when_connected_account_loses_premium(self):
+        await self.broadcast.sync_pool({}, self.pool)
+        self.assertIn(self.name, self.pool)
+        self.client.premium = None
+
+        skipped = await self.broadcast.sync_pool({}, self.pool)
+
+        self.assertFalse(self.pool)
+        self.assertFalse(self.client.connected)
+        self.assertFalse(self.session.exists())
+        self.assertEqual(self.target.read_bytes(), b"test session")
+        self.assertEqual([row["status"] for row in skipped], ["no_premium"])
+        self.assertEqual(self.alerts.await_args.args[2], [self.name])
+
+    async def test_recycles_connected_frozen_session_before_premium_check(self):
+        await self.broadcast.sync_pool({}, self.pool)
+        self.client.frozen = True
+        self.client.premium = None
+        journal = self.session.with_name(self.session.name + "-journal")
+        journal.write_bytes(b"test sidecar")
+
+        skipped = await self.broadcast.sync_pool({}, self.pool)
+
+        self.assertFalse(self.pool)
+        self.assertFalse(self.session.exists())
+        self.assertFalse(self.target.exists())
+        self.assertEqual((self.bin / self.session.name).read_bytes(), b"test session")
+        self.assertEqual((self.bin / journal.name).read_bytes(), b"test sidecar")
+        self.assertEqual([row["status"] for row in skipped], ["frozen"])
+        self.assertEqual(self.alerts.await_args.args[1][0][0], self.name)
+
+    async def test_recycles_frozen_session_on_first_connection(self):
+        b = self.broadcast
+        self.locks.close()
+        self.pool.clear()
+        self.session.unlink()
+        with closing(sqlite3.connect(self.session)) as db:
+            with db:
+                db.execute("CREATE TABLE sessions (auth_key BLOB)")
+                db.execute("INSERT INTO sessions VALUES (?)", (b"test key",))
+        self.client.frozen = True
+        self.client.connected = False
+        device = dict.fromkeys(("device_model", "system_version", "app_version", "lang_code"), "test")
+        with patch.object(b, "TelegramClient", return_value=self.client), patch.object(
+            b, "get_device_profile", new=AsyncMock(return_value=device),
+        ):
+            skipped = await b.sync_pool({"api_id": 1, "api_hash": "test"}, self.pool)
+
+        self.assertFalse(self.pool)
+        self.assertFalse(self.session.exists())
+        self.assertTrue((self.bin / self.session.name).is_file())
+        self.assertEqual([row["status"] for row in skipped], ["frozen"])
+
+    async def test_recycles_session_when_profile_returns_frozen_error(self):
+        self.client.profile_error = FrozenMethodInvalidError(request=None)
+
+        skipped = await self.broadcast.sync_pool({}, self.pool)
+
+        self.assertFalse(self.session.exists())
+        self.assertTrue((self.bin / self.session.name).is_file())
+        self.assertEqual([row["status"] for row in skipped], ["frozen"])
+
+    async def test_leaves_file_when_recycle_bin_unavailable(self):
+        self.client.frozen = True
+        with patch.object(self.broadcast, "recycle_files", side_effect=OSError("bin unavailable")):
+            skipped = await self.broadcast.sync_pool({}, self.pool)
+
+        self.assertFalse(self.pool)
+        self.assertTrue(self.session.exists())
+        self.assertEqual([row["status"] for row in skipped], ["frozen"])
+        self.assertEqual(self.alerts.await_args.args[1], [])
+        self.assertEqual(self.alerts.await_args.args[3][0][2], "frozen")
+
+    async def test_recycles_session_when_frozen_is_reported_during_sending(self):
+        b = self.broadcast
+        b.FRIENDS_PATH.write_text("@example_target", encoding="utf-8")
+        frozen = {
+            "session_name": self.name,
+            "status": "frozen",
+            "sent_this_run": 0,
+            "errors": 1,
+            "peer_flood_events": 0,
+        }
+        with patch.object(b, "run_account", new=AsyncMock(return_value=frozen)), patch.multiple(
+            b, alert=AsyncMock(), resolve_alert=AsyncMock(),
+        ):
+            await b.run_cycle({}, self.pool, [])
+
+        self.assertFalse(self.pool)
+        self.assertFalse(self.session.exists())
+        self.assertTrue((self.bin / self.session.name).is_file())
+
+    async def test_retries_premium_check_after_connection_error(self):
+        self.client.premium = False
+        self.client.freeze_error = ConnectionError("temporary failure")
+
+        await self.broadcast.sync_pool({}, self.pool)
+
+        self.assertIn(self.name, self.pool)
+        self.assertTrue(self.session.exists())
+        self.client.freeze_error = None
+        await self.broadcast.sync_pool({}, self.pool)
+        self.assertTrue(self.target.exists())
+
+    async def test_partial_recycle_leaves_session_discoverable(self):
+        self.client.frozen = True
+        journal = self.session.with_name(self.session.name + "-journal")
+        journal.write_bytes(b"test sidecar")
+
+        def recycle_one_file(paths):
+            self.recycle(paths[:1])
+            raise OSError("partial success")
+
+        with patch.object(self.broadcast, "recycle_files", side_effect=recycle_one_file):
+            await self.broadcast.sync_pool({}, self.pool)
+
+        self.assertTrue(self.session.exists())
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.broadcast.discover_accounts(), [self.name])
+
+    async def test_idle_cleanup_recycles_sessions_with_historical_failures(self):
+        b = self.broadcast
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        b.save_json_map(b.ACCOUNT_DAILY_PATH, {"account": {yesterday: {"sent": 0, "failed": 1}}})
+        with patch.object(b, "alert", new=AsyncMock()):
+            await b.delete_idle_sessions({"idle_session_days": 1}, self.pool)
+
+        self.assertFalse(self.session.exists())
+        self.assertTrue((self.bin / self.session.name).exists())
+        self.assertEqual(b._load_account_daily(), {})
+
+    async def test_reports_failure_and_keeps_session_if_move_fails(self):
+        self.client.premium = False
+        self.target.parent.write_text("blocks directory creation", encoding="utf-8")
+
+        skipped = await self.broadcast.sync_pool({}, self.pool)
+
+        self.assertFalse(self.pool)
+        self.assertTrue(self.session.exists())
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["status"], "no_premium")
+        self.assertEqual(self.alerts.await_args.args[2], [])
+        self.assertEqual(self.alerts.await_args.args[3][0][0], self.name)
+

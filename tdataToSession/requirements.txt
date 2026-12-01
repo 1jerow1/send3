@@ -1,0 +1,9 @@
+# Версия opentele на PyPI устарела и не читает tdata свежих версий
+# Telegram Desktop (падает с ошибкой "No account has been loaded").
+# Поэтому ставим версию прямо с GitHub:
+#   pip install -r requirements.txt
+# Если нет git - см. пояснение ниже.
+git+https://github.com/thedemons/opentele.git
+
+# Нужен для подключения через прокси (../proxies.txt)
+PySocks

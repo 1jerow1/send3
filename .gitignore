@@ -1,0 +1,17 @@
+# Track source files and keep local runtime data out of Git.
+/*
+!/.gitignore
+!/*.py
+!/*.bat
+!/requirements.txt
+!/README.md
+/tempCodeRunnerFile.py
+!/tests/
+/tests/*
+!/tests/*.py
+!/tdataToSession/
+/tdataToSession/*
+!/tdataToSession/*.py
+!/tdataToSession/.gitignore
+!/tdataToSession/README.md
+!/tdataToSession/requirements.txt
