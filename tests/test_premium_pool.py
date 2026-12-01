@@ -1,11 +1,12 @@
 import importlib
+import json
 import logging
 import sqlite3
 import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -230,6 +231,60 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.pool)
         self.assertFalse(self.session.exists())
         self.assertTrue((self.bin / self.session.name).is_file())
+        report = json.loads((b.REPORTS_DIR / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["accounts_connected"], 0)
+        self.assertEqual(report["accounts_restricted"], 1)
+
+    async def test_report_is_written_when_all_accounts_are_paused(self):
+        b = self.broadcast
+        b.FRIENDS_PATH.write_text("@example_target", encoding="utf-8")
+        until = (datetime.now() + timedelta(hours=1)).isoformat()
+        b.save_json_map(b.NO_SEND_PAUSE_PATH, {"account": until})
+
+        with patch.multiple(b, alert=AsyncMock(), resolve_alert=AsyncMock()):
+            await b.run_cycle({}, self.pool, [])
+            self.assertEqual(b.alert.await_args.kwargs["key"], "all_paused")
+            self.assertIn("Все 1", b.alert.await_args.args[0])
+
+        report = json.loads((b.REPORTS_DIR / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["accounts_connected"], 1)
+        self.assertEqual(report["accounts_sending"], 0)
+        self.assertEqual(report["accounts_restricted"], 0)
+        self.assertEqual(report["accounts"][0]["status"], "no_send_pause")
+
+    async def test_report_separates_connections_sends_and_telegram_restrictions(self):
+        b = self.broadcast
+        b.FRIENDS_PATH.write_text("@example_target", encoding="utf-8")
+        self.pool["restricted"] = {"session_name": "restricted", "client": ConnectedAccount(), "proxy": None}
+        self.pool["offline"] = {"session_name": "offline", "client": ConnectedAccount(), "proxy": None}
+        self.pool["offline"]["client"].connected = False
+        await b.set_no_send_pause("restricted", 1, reason="flood_wait")
+        await b.set_no_send_pause("offline", 1)
+
+        sent = {
+            "session_name": self.name,
+            "status": "peer_flood",
+            "sent_this_run": 2,
+            "errors": 1,
+            "peer_flood_events": 1,
+        }
+        with patch.multiple(b, run_account=AsyncMock(return_value=sent), alert=AsyncMock(), resolve_alert=AsyncMock()):
+            await b.run_cycle({}, self.pool, [])
+            report_path = b.REPORTS_DIR / "latest.json"
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [report["accounts_connected"], report["accounts_sending"], report["accounts_restricted"]],
+                [2, 1, 1],
+            )
+
+            b.FRIENDS_PATH.write_text("", encoding="utf-8")
+            await b.run_cycle({}, self.pool, [])
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["accounts_total"], 3)
+            self.assertEqual(
+                [report["accounts_connected"], report["accounts_sending"], report["accounts_restricted"]],
+                [2, 0, 1],
+            )
 
     async def test_retries_premium_check_after_connection_error(self):
         self.client.premium = False

@@ -389,7 +389,7 @@ def make_bot_reply_handler(session_name: str):
                 # Аккаунт заблокирован по жалобам: рассылку останавливаем через
                 # общую паузу — run_account проверяет её перед каждым сообщением.
                 hours = cfg.get("spambot_block_pause_hours", 12)
-                until = await set_no_send_pause(session_name, hours)
+                until = await set_no_send_pause(session_name, hours, reason="spambot_blocked")
                 log.warning(
                     "[%s] %s: аккаунт заблокирован за нарушение ToS — пауза рассылки на %sч, до %s",
                     session_name, bot_username, hours, until.strftime("%d.%m %H:%M"),
@@ -461,23 +461,31 @@ def _load_no_send_pause() -> dict:
     return load_json_map(NO_SEND_PAUSE_PATH)
 
 
+def _pause_until(pause: str | dict) -> datetime:
+    # Старые записи содержат только дату окончания.
+    return datetime.fromisoformat(pause["until"] if isinstance(pause, dict) else pause)
+
+
+def _active_send_pauses() -> dict:
+    now = datetime.now()
+    return {account: pause for account, pause in _load_no_send_pause().items() if _pause_until(pause) > now}
+
+
 def no_send_paused_until(session_name: str) -> datetime | None:
-    """До какого времени аккаунт на паузе после пустого цикла (None — не на паузе)."""
-    until = _load_no_send_pause().get(account_key(session_name))
-    if not until:
+    """До какого времени аккаунт на паузе (None, если паузы нет)."""
+    pause = _load_no_send_pause().get(account_key(session_name))
+    if not pause:
         return None
-    until_dt = datetime.fromisoformat(until)
-    return until_dt if until_dt > datetime.now() else None
+    until = _pause_until(pause)
+    return until if until > datetime.now() else None
 
 
-async def set_no_send_pause(session_name: str, hours: float) -> datetime:
+async def set_no_send_pause(session_name: str, hours: float, *, reason: str | None = None) -> datetime:
     async with _state_lock:
-        data = _load_no_send_pause()
-        now = datetime.now()
-        # Заодно выкидываем истёкшие паузы, чтобы файл не разрастался.
-        data = {k: v for k, v in data.items() if datetime.fromisoformat(v) > now}
-        until = now + timedelta(hours=hours)
-        data[account_key(session_name)] = until.isoformat(timespec="seconds")
+        data = _active_send_pauses()
+        until = datetime.now() + timedelta(hours=hours)
+        expires_at = until.isoformat(timespec="seconds")
+        data[account_key(session_name)] = {"until": expires_at, "reason": reason} if reason else expires_at
         save_json_map(NO_SEND_PAUSE_PATH, data)
         return until
 
@@ -1679,7 +1687,7 @@ async def run_account(
         if flood_wait_pause_seconds is not None:
             # Длинный FloodWait: пауза ровно на срок, который назвал Telegram,
             # а не стандартные no_send_pause_hours.
-            until = await set_no_send_pause(session_name, flood_wait_pause_seconds / 3600)
+            until = await set_no_send_pause(session_name, flood_wait_pause_seconds / 3600, reason="flood_wait")
             log.warning(
                 "[%s] FloodWait %s сек — пауза рассылки до %s",
                 session_name, flood_wait_pause_seconds, until.strftime("%d.%m %H:%M"),
@@ -1700,7 +1708,8 @@ async def run_account(
             else:
                 reason = "За цикл не удалось отправить ни одного сообщения"
             pause_hours = cfg.get("no_send_pause_hours", 24)
-            until = await set_no_send_pause(session_name, pause_hours)
+            restricted = peer_flood_stop or (total_sent == 0 and stats["peer_flood_events"] > 0)
+            until = await set_no_send_pause(session_name, pause_hours, reason="peer_flood" if restricted else None)
             log.warning(
                 "[%s] %s (попыток: %s) — пауза рассылки на %sч, до %s",
                 session_name, reason,
@@ -2613,8 +2622,7 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
         log.warning("Список друзей пуст (%s), отправлять некому", FRIENDS_PATH.name)
         await alert(f"📭 <b>{FRIENDS_PATH.name} пуст</b> — рассылать некому.",
                     key="no_recipients", cooldown_hours=24, fingerprint="empty")
-        if skipped:
-            write_report(skipped)
+        write_report(skipped, pool)
         return
 
     invalid_min_attempts = cfg.get("invalid_username_min_attempts", 1)
@@ -2650,8 +2658,7 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
             f"(отправлено: {len(already_sent_here)}, невалидных: {len(invalid_skipped)}). Залей новую базу.",
             key="no_recipients", cooldown_hours=24, fingerprint="exhausted",
         )
-        if skipped:
-            write_report(skipped)
+        write_report(skipped, pool)
         return
     await resolve_alert("no_recipients", f"✅ В {FRIENDS_PATH.name} снова есть кому рассылать: {len(friends)}")
     log.info("Загружено друзей для рассылки: %s", len(friends))
@@ -2680,13 +2687,12 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
             "peer_flood_events": 0,
         }]
     if not active:
-        log.warning("Все аккаунты на связи сейчас на паузе после пустых циклов — рассылки в этом цикле нет")
+        log.warning("Все аккаунты в пуле на паузе, рассылка в этом цикле пропущена")
         await alert(
-            f"⏸ <b>Все {len(working)} аккаунтов на паузе</b> после циклов без единой отправки — "
-            "рассылка стоит, пока пауза не кончится (no_send_pause_hours).",
+            f"⏸ <b>Все {len(pool)} аккаунтов на паузе</b> – рассылка возобновится после окончания паузы.",
             key="all_paused", cooldown_hours=12,
         )
-        write_report(skipped)
+        write_report(skipped, pool)
         return
     await resolve_alert("all_paused", "▶️ Аккаунты вышли с паузы — рассылка идёт")
 
@@ -2720,10 +2726,10 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
     for result in results:
         if isinstance(result, BaseException):
             raise result
-    write_report(results + skipped)
+    write_report(results + skipped, pool)
 
 
-def write_report(results: list) -> None:
+def write_report(results: list, pool: dict) -> None:
     # window_limit / quarantine / quiet_hours — аккаунт полностью жив (на связи,
     # автоответ работает), просто в этом цикле осознанно не слал: упёрся в
     # 12-часовой лимит, ещё не отбыл карантин, или сейчас его тихие часы.
@@ -2732,6 +2738,16 @@ def write_report(results: list) -> None:
         1 for r in results
         if r["status"] in ("ok", "peer_flood", "window_limit", "quarantine", "quiet_hours")
     )
+    accounts_connected = sum(entry["client"].is_connected() for entry in pool.values())
+    accounts_sending = sum(r["sent_this_run"] > 0 for r in results)
+    restricted_accounts = {account_key(r["session_name"]) for r in results if r["status"] == "frozen"}
+    if pool:
+        pool_accounts = {account_key(name) for name in pool}
+        restricted_accounts.update(
+            account for account, pause in _active_send_pauses().items()
+            if account in pool_accounts and isinstance(pause, dict)
+            and pause.get("reason") in ("spambot_blocked", "flood_wait", "peer_flood")
+        )
     total_sent_this_run = sum(r["sent_this_run"] for r in results)
     sent_recipients = {
         normalize_username(friend) for friend, entry in load_json_map(SENT_PATH).items()
@@ -2740,8 +2756,11 @@ def write_report(results: list) -> None:
 
     report = {
         "run_at": datetime.now().isoformat(timespec="seconds"),
-        "accounts_total": len(results),
+        "accounts_total": len(pool.keys() | {r["session_name"] for r in results}),
         "accounts_working": accounts_working,
+        "accounts_connected": accounts_connected,
+        "accounts_sending": accounts_sending,
+        "accounts_restricted": len(restricted_accounts),
         "recipients_sent_this_run": total_sent_this_run,
         "recipients_sent_all_time": len(sent_recipients),
         "accounts": results,
@@ -2875,8 +2894,7 @@ async def main() -> None:
                 else:
                     log.warning("Нет ни одного рабочего аккаунта — рассылка невозможна")
                     await alert(no_working_text(skipped), key="no_working", cooldown_hours=6)
-                    if skipped:
-                        write_report(skipped)
+                    write_report(skipped, pool)
                 if working and report_due(cfg):
                     await send_daily_report(cfg, working)
                 if working:

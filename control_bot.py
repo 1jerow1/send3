@@ -833,12 +833,18 @@ def status_view() -> str:
         details = [f"сессий: {sessions}", f"прокси: {n_proxies}", f"отправлено сегодня: {sent_today}"]
         latest = read_json(cdir / "reports" / "latest.json")
         run_at = _parse_iso(latest.get("run_at"))
-        if run_at:
+        if run_at and "accounts_connected" not in latest:
             details.append(
                 f"в последнем цикле работало {latest.get('accounts_working', '?')}/{latest.get('accounts_total', '?')} "
                 f"({run_at.strftime('%d.%m %H:%M')})"
             )
         lines.append(" · ".join(details))
+        if run_at and "accounts_connected" in latest:
+            lines.append(
+                f"Последний цикл ({run_at.strftime('%d.%m %H:%M')}) – "
+                f"на связи {latest['accounts_connected']} · отправляли {latest.get('accounts_sending', '?')} · "
+                f"ограничены Telegram {latest.get('accounts_restricted', '?')}"
+            )
         statuses = Counter(a.get("status") for a in latest.get("accounts", []) if isinstance(a, dict))
         if statuses.get("no_proxy_capacity"):
             lines.append(f"⚠️ не хватило прокси: {statuses['no_proxy_capacity']} акк.")

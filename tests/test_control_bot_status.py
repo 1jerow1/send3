@@ -115,6 +115,20 @@ class AutosenderStatusTests(unittest.TestCase):
         self.assertIn('сессий: 1', status)
         self.assertIn('в последнем цикле работало 1/2', status)
 
+    def test_status_shows_distinct_counters_from_latest_cycle(self):
+        (self.profile / 'reports').mkdir()
+        (self.profile / 'reports' / 'latest.json').write_text(
+            '{"run_at":"2026-12-01T22:00:00","accounts_connected":4,"accounts_sending":0,"accounts_restricted":3}',
+            encoding='utf-8',
+        )
+        with patch.object(bot, 'ROOT_DIR', self.root), patch.object(
+            bot, 'iter_clients', return_value=[('demo', self.profile, {})],
+        ), patch.object(bot, 'autosender_status', return_value=[]):
+            status = bot.status_view()
+
+        self.assertIn('01.12 22:00', status)
+        self.assertIn('на связи 4 · отправляли 0 · ограничены Telegram 3', status)
+
 
 class StatusDeliveryTests(unittest.TestCase):
     def call_status(self, command, *responses):
