@@ -79,6 +79,10 @@ class BotApiError(Exception):
     pass
 
 
+class BotApiTransientError(BotApiError):
+    pass
+
+
 def bot_api(token: str, method: str, params: dict | None = None, timeout: float = 30):
     """Вызов Bot API. Ошибку Telegram бросает как BotApiError — без токена в тексте."""
     request = urllib.request.Request(
@@ -90,12 +94,16 @@ def bot_api(token: str, method: str, params: dict | None = None, timeout: float 
         with urllib.request.urlopen(request, timeout=timeout) as resp:
             body = json.load(resp)
     except urllib.error.HTTPError as e:
-        try:
-            body = json.load(e)
-        except Exception:
-            raise BotApiError(f"{method}: HTTP {e.code}") from None
-    except urllib.error.URLError as e:
-        raise BotApiError(f"{method}: нет связи с Telegram ({e.reason})") from None
+        error_type = BotApiTransientError if 500 <= e.code < 600 else BotApiError
+        with e:
+            try:
+                description = json.load(e).get("description")
+            except (OSError, ValueError, AttributeError):
+                description = None
+        description = description or f"HTTP {e.code}"
+        raise error_type(f"{method}: {description}") from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        raise BotApiTransientError(f"{method}: нет связи с Telegram ({getattr(e, 'reason', e)})") from None
     if not body.get("ok"):
         raise BotApiError(f"{method}: {body.get('description') or body}")
     return body["result"]

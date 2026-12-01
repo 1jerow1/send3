@@ -51,6 +51,7 @@ from bot_alerts import (
     DEFAULT_ADMIN_USERNAMES,
     ROOT_DIR,
     BotApiError,
+    BotApiTransientError,
     bot_api,
     esc,
     fit,
@@ -83,6 +84,7 @@ LOCK_PATH = ROOT_DIR / "control_bot.lock"
 LOGS_DIR = ROOT_DIR / "logs"
 AUTOSENDER_DIR = ROOT_DIR.parent / "autosenderNoPrem"
 AUTOSENDER_CHECK_INTERVAL = 60
+STATUS_SEND_TIMEOUT = 15
 
 DEFAULT_WARN_HOURS = 48
 DEFAULT_CHECK_MINUTES = 60
@@ -133,11 +135,12 @@ class State:
         price_per_day   — {ключ Proxyline: $ за 1 прокси-день} по прошлому продлению;
         renewed         — {"ip:port": когда продлевали} — предупредить о повторе.
         proxy_health_failures — сбои связи, о которых уже пришло уведомление.
-        autosender_running — последнее зафиксированное состояние autosenderNoPrem.
+        autosender_running – последнее состояние процессов по профилям autosenderNoPrem.
     """
 
     def __init__(self) -> None:
         self.data = read_json(STATE_PATH)
+        self.autosender_status_dirty = False
         for key in ("pending", "expiry_notified", "price_per_day", "renewed", "proxy_health_failures"):
             if not isinstance(self.data.get(key), dict):
                 self.data[key] = {}
@@ -160,6 +163,7 @@ class State:
             for k in [k for k, v in stored.items() if str(v) < cutoff]:
                 del stored[k]
         write_json(STATE_PATH, self.data)
+        self.autosender_status_dirty = False
 
 
 state: State
@@ -321,8 +325,10 @@ def _split(text: str, limit: int = 4000) -> list:
     return [fit(c) for c in chunks]
 
 
-def send(chat_id: int, text: str, buttons: list | None = None, keyboard: dict | None = None) -> None:
+def send(chat_id: int, text: str, buttons: list | None = None, keyboard: dict | None = None,
+         *, retry_transient: bool = False) -> None:
     chunks = _split(text)
+    timeout = STATUS_SEND_TIMEOUT if retry_transient else 30
     for i, chunk in enumerate(chunks):
         params = {"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True}
         if i == len(chunks) - 1:
@@ -330,7 +336,13 @@ def send(chat_id: int, text: str, buttons: list | None = None, keyboard: dict | 
                 params["reply_markup"] = {"inline_keyboard": buttons}
             elif keyboard:
                 params["reply_markup"] = keyboard
-        api("sendMessage", params)
+        try:
+            api("sendMessage", params, timeout=timeout)
+        except BotApiTransientError:
+            if not retry_transient:
+                raise
+            time.sleep(1)
+            api("sendMessage", params, timeout=timeout)
 
 
 def edit(chat_id: int, message_id: int, text: str, buttons: list | None = None) -> None:
@@ -697,9 +709,9 @@ def _lock_pid(path: Path) -> int:
 
 def autosender_running(directory: Path) -> bool | None:
     """Проверяет блокировку, которую autosenderNoPrem держит до выхода."""
-    if not directory.is_dir():
-        return None
     try:
+        if not directory.is_dir():
+            return None
         with (directory / "auto_senderNoPrem.lock").open("rb", buffering=0) as lock:
             try:
                 if os.name == "nt":
@@ -719,15 +731,34 @@ def autosender_running(directory: Path) -> bool | None:
     return False
 
 
-def autosender_status(today: str) -> list[str]:
-    directory = AUTOSENDER_DIR
-    running = autosender_running(directory)
-    if running is None:
-        return ["⚪ <b>autosenderNoPrem</b> – статус недоступен"]
-
-    status = "🟢 <b>autosenderNoPrem</b> – работает" if running else "🔴 <b>autosenderNoPrem</b> – не запущен"
+def autosender_profiles() -> list[tuple[str, Path]]:
+    profiles = [("", AUTOSENDER_DIR)]
     try:
-        sessions = sum(1 for path in (directory / "sessions").glob("*.session") if path.is_file())
+        directories = sorted((AUTOSENDER_DIR / "clients").iterdir())
+    except FileNotFoundError:
+        return profiles
+    profiles.extend((path.name, path) for path in directories if (path / "settings.json").is_file())
+    return profiles
+
+
+def autosender_label(profile: str) -> str:
+    return f"autosenderNoPrem / {esc(profile)}" if profile else "autosenderNoPrem"
+
+
+def autosender_profile_status(profile: str, directory: Path, today: str) -> list[str]:
+    running = autosender_running(directory)
+    label = autosender_label(profile)
+    if running is None:
+        return [f"⚪ <b>{label}</b> – статус недоступен"]
+
+    icon, description = ("🟢", "запущен") if running else ("🔴", "не запущен")
+    status = f"{icon} <b>{label}</b> – {description}"
+    try:
+        sessions = sum(
+            1 for path in (directory / "sessions").glob("*.session")
+            if path.suffix == ".session" and path.is_file()
+            and "conflict" not in path.stem.lower() and "конфликт" not in path.stem.lower()
+        )
     except OSError:
         sessions = "?"
     try:
@@ -742,23 +773,54 @@ def autosender_status(today: str) -> list[str]:
     return [status, f"сессий: {sessions} · отправляли сегодня: {sending_accounts} · отправлено сегодня: {sent_today}"]
 
 
+def autosender_status(today: str) -> list[str]:
+    try:
+        profiles = autosender_profiles()
+    except OSError:
+        log.exception("Не удалось прочитать список профилей autosenderNoPrem")
+        return ["⚪ <b>autosenderNoPrem</b> – список профилей недоступен"]
+    lines = []
+    for profile, directory in profiles:
+        if lines:
+            lines.append("")
+        lines.extend(autosender_profile_status(profile, directory, today))
+    return lines
+
+
 def check_autosender() -> None:
-    running = autosender_running(AUTOSENDER_DIR)
-    previous = state.data.get("autosender_running")
-    if running is None or running == previous:
+    stored = state.data.get("autosender_running")
+    if isinstance(stored, bool):
+        previous = {"": stored}
+    else:
+        previous = stored if isinstance(stored, dict) else {}
+    observed = {profile: autosender_running(directory) for profile, directory in autosender_profiles()}
+    # При недоступном каталоге сохраняем последнее известное состояние всех профилей.
+    if all(running is None for running in observed.values()):
         return
-    if isinstance(previous, bool):
-        status = "🟢 снова работает" if running else "🔴 остановился"
-        if not send_alert_sync(f"<b>autosenderNoPrem</b> – {status}"):
-            return
-    state.data["autosender_running"] = running
-    state.save()
+    current = {profile: previous[profile] for profile in observed if profile in previous}
+    for profile, running in observed.items():
+        last_running = previous.get(profile)
+        if running is None or running == last_running:
+            continue
+        if isinstance(last_running, bool):
+            status = "🟢 снова запущен" if running else "🔴 остановился"
+            if not send_alert_sync(f"<b>{autosender_label(profile)}</b> – {status}"):
+                continue
+        current[profile] = running
+    if current != stored:
+        state.data["autosender_running"] = current
+        state.autosender_status_dirty = True
+    if state.autosender_status_dirty:
+        state.save()
 
 
 def status_view() -> str:
     today = date.today().isoformat()
     lines = ["📊 <b>Статус клиентов</b>"]
-    for name, cdir, cfg in iter_clients():
+    clients = iter_clients()
+    if (ROOT_DIR / "config.json").is_file():
+        clients.insert(0, ("send3 / основной", ROOT_DIR, read_json(ROOT_DIR / "config.json")))
+    for name, cdir, cfg in clients:
         running = _pid_alive(_lock_pid(cdir / "broadcast.lock"))
         sessions_dir = cdir / "sessions"
         sessions = len(list(sessions_dir.glob("*.session"))) if sessions_dir.is_dir() else 0
@@ -767,14 +829,14 @@ def status_view() -> str:
             n_proxies = len(load_proxies(cdir / "proxies.txt", cfg.get("default_proxy_type", "socks5")))
         except Exception:
             n_proxies = "?"
-        lines += ["", f"{'🟢' if running else '🔴'} <b>{esc(name)}</b> — {'работает' if running else 'не запущен'}"]
+        lines += ["", f"{'🟢' if running else '🔴'} <b>{esc(name)}</b> – {'запущен' if running else 'не запущен'}"]
         details = [f"сессий: {sessions}", f"прокси: {n_proxies}", f"отправлено сегодня: {sent_today}"]
         latest = read_json(cdir / "reports" / "latest.json")
         run_at = _parse_iso(latest.get("run_at"))
         if run_at:
             details.append(
-                f"в работе {latest.get('accounts_working', '?')}/{latest.get('accounts_total', '?')} "
-                f"(цикл {run_at.strftime('%d.%m %H:%M')})"
+                f"в последнем цикле работало {latest.get('accounts_working', '?')}/{latest.get('accounts_total', '?')} "
+                f"({run_at.strftime('%d.%m %H:%M')})"
             )
         lines.append(" · ".join(details))
         statuses = Counter(a.get("status") for a in latest.get("accounts", []) if isinstance(a, dict))
@@ -1007,7 +1069,7 @@ def handle_message(msg: dict) -> None:
         body, buttons = proxies_view()
         send(chat_id, body, buttons)
     elif command == "/status" or text == BTN_STATUS:
-        send(chat_id, status_view())
+        send(chat_id, status_view(), retry_transient=True)
     elif command == "/balance" or text == BTN_BALANCE:
         send(chat_id, balance_view())
     elif command == "/renew":
@@ -1257,7 +1319,7 @@ def main() -> None:
                 try:
                     check_autosender()
                 except OSError:
-                    log.exception("Не удалось сохранить статус autosenderNoPrem")
+                    log.exception("Ошибка проверки или сохранения статуса autosenderNoPrem")
                 try:
                     count = archive_unused_proxies(
                         [ROOT_DIR, *(folder for _, folder, _ in iter_clients())],
