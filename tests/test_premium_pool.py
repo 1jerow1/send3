@@ -10,7 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from telethon.errors import FrozenMethodInvalidError
+from telethon.errors import FrozenMethodInvalidError, UsernameNotOccupiedError
+from telethon.tl.functions.contacts import ResolveUsernameRequest
 from telethon.tl.functions.help import GetAppConfigRequest
 from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.types import JsonNumber, JsonObject, JsonObjectValue, User
@@ -25,6 +26,7 @@ class ConnectedAccount:
         self.frozen = False
         self.profile_error = None
         self.freeze_error = None
+        self.resolve_username_error = UsernameNotOccupiedError(request=None)
         self.connected = True
 
     def is_connected(self):
@@ -46,6 +48,10 @@ class ConnectedAccount:
 
     async def __call__(self, request):
         if isinstance(request, GetStateRequest):
+            return None
+        if isinstance(request, ResolveUsernameRequest) and request.username == "durova":
+            if self.resolve_username_error:
+                raise self.resolve_username_error
             return None
         if isinstance(request, GetAppConfigRequest):
             if self.freeze_error:
@@ -127,6 +133,25 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.target.read_bytes(), b"test session")
         self.assertEqual([row["status"] for row in skipped], ["no_premium"])
         self.assertEqual(self.alerts.await_args.args[2], [self.name])
+
+    async def test_recycles_session_when_durova_lookup_reports_frozen(self):
+        self.client.resolve_username_error = FrozenMethodInvalidError(request=None)
+
+        skipped = await self.broadcast.sync_pool({}, self.pool)
+
+        self.assertFalse(self.session.exists())
+        self.assertTrue((self.bin / self.session.name).is_file())
+        self.assertEqual([row["status"] for row in skipped], ["frozen"])
+
+    async def test_successful_durova_lookup_allows_premium_check_without_app_config(self):
+        self.client.resolve_username_error = None
+        self.client.freeze_error = ConnectionError("configuration unavailable")
+        self.client.premium = False
+
+        skipped = await self.broadcast.sync_pool({}, self.pool)
+
+        self.assertTrue(self.target.is_file())
+        self.assertEqual([row["status"] for row in skipped], ["no_premium"])
 
     async def test_recycles_connected_frozen_session_before_premium_check(self):
         await self.broadcast.sync_pool({}, self.pool)

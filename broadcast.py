@@ -26,9 +26,11 @@ from telethon.errors import (
     SessionRevokedError,
     UserAlreadyParticipantError,
     UsernameInvalidError,
+    UsernameNotOccupiedError,
 )
 from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.functions.channels import ToggleForumRequest
+from telethon.tl.functions.contacts import ResolveUsernameRequest
 from telethon.tl.functions.help import GetAppConfigRequest
 from telethon.tl.functions.messages import (
     CheckChatInviteRequest,
@@ -986,7 +988,12 @@ async def warm_up_with_bot(client: TelegramClient, cfg: dict, session_name: str)
 
 async def is_frozen(client: TelegramClient) -> bool:
     try:
-        result = await client(GetAppConfigRequest(hash=0))
+        try:
+            await client(ResolveUsernameRequest(username="durova"))
+            return False
+        except (UsernameInvalidError, UsernameNotOccupiedError):
+            # Имя может стать недоступным. Тогда проверяем признак заморозки в конфигурации.
+            result = await client(GetAppConfigRequest(hash=0))
     except FrozenMethodInvalidError:
         return True
     config = getattr(result, "config", None)
