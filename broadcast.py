@@ -134,7 +134,7 @@ ACCOUNT_DAILY_PATH = BASE_DIR / "account_daily.json"
 # в idle_session_days — больше этого значения оно не поднимается).
 ACCOUNT_DAILY_KEEP_DAYS = 14
 # Сколько дней подряд без отправок по умолчанию приводит к удалению сессии.
-DEFAULT_IDLE_SESSION_DAYS = 2
+DEFAULT_IDLE_SESSION_DAYS = 1
 INVALID_PATH = BASE_DIR / "invalid_friends.json"
 REPORT_STATE_PATH = BASE_DIR / "report_state.json"
 WARMUP_PATH = BASE_DIR / "warmup_state.json"
@@ -2311,7 +2311,7 @@ async def _drop_from_pool(
 
 async def delete_idle_sessions(cfg: dict, pool: dict) -> None:
     """Отправляет в корзину сессии аккаунтов, которые idle_session_days дней подряд (по
-    умолчанию 2) ничего не разослали, и освобождает их места на прокси — туда
+    умолчанию 1) ничего не разослали, и освобождает их места на прокси — туда
     сядут аккаунты, которым не хватило.
 
     Удаляем только тех, у кого в каждый из этих завершённых дней были сбои самого
@@ -2392,8 +2392,9 @@ async def sync_pool(cfg: dict, pool: dict) -> list:
     Сессии, у которых Telegram подтвердил потерю авторизации (в том числе
     AuthKeyDuplicatedError), удаляются с диска — и живые из пула, и новые. Новые
     остаются на диске при ошибке проверки поиска пользователя (см. connect_account).
-    Сессии замороженных аккаунтов отправляются в корзину, сессии рабочих аккаунтов
-    без Telegram Premium переносятся в NO_PREMIUM_DIR. Место на прокси освобождается.
+    Замороженные аккаунты отключаются, а сбой записывается для дневной проверки
+    в delete_idle_sessions. Сессии без Telegram Premium переносятся в NO_PREMIUM_DIR,
+    освобождая место на прокси.
 
     Прокси закрепляется за сессией при первом подключении; правку proxies.txt по
     уже живой сессии подхватит только перезапуск. Сессий на один прокси — не больше
@@ -2407,7 +2408,7 @@ async def sync_pool(cfg: dict, pool: dict) -> list:
     # Для уведомления в бота управления (alert_pool_events).
     removed: list = []      # (сессия, причина) — удалены как мёртвые
     moved: list = []        # отложены без Premium
-    cleanup_failed: set[str] = set()
+    skip_connect: set[str] = set()
     failed: list = []       # (сессия, прокси, статус, ошибка) — не подключились, ещё попробуем
     no_proxy: list = []     # не хватило места на прокси
     timeout = cfg.get("connect_timeout_seconds", 30)
@@ -2438,22 +2439,19 @@ async def sync_pool(cfg: dict, pool: dict) -> list:
             if await _drop_from_pool(pool, session_name, delete_session=True):
                 removed.append((session_name, "потерял авторизацию"))
         elif status in ("frozen", "no_premium"):
+            skip_connect.add(session_name)
             if status == "frozen":
                 detail = FROZEN_DETAIL
-                if await _drop_from_pool(pool, session_name, recycle=True):
-                    removed.append((session_name, detail))
-                else:
-                    cleanup_failed.add(session_name)
-                    detail += "; could not recycle session"
+                await record_account_day(session_name, failed=1)
+                await _drop_from_pool(pool, session_name)
+                failed.append((session_name, entry["proxy"], status, detail))
             else:
                 detail = "Account has no Telegram Premium"
                 if await _drop_from_pool(pool, session_name, move_to=NO_PREMIUM_DIR):
                     moved.append(session_name)
                 else:
-                    cleanup_failed.add(session_name)
                     detail += "; could not move session"
-            if session_name in cleanup_failed:
-                failed.append((session_name, entry["proxy"], status, detail))
+                    failed.append((session_name, entry["proxy"], status, detail))
             skipped.append(skipped_account_stats({
                 "session_name": session_name,
                 "proxy": entry["proxy"],
@@ -2482,7 +2480,7 @@ async def sync_pool(cfg: dict, pool: dict) -> list:
     #    каждое входящее по config.json (autoreply_enabled), так что автоответ
     #    можно включить/выключить без перезапуска.
     for session_name in accounts:
-        if session_name in pool or session_name in cleanup_failed:
+        if session_name in pool or session_name in skip_connect:
             continue
         proxy = proxy_map.get(session_name)
         if proxy is PROXY_CAPACITY_EXCEEDED:
@@ -2518,16 +2516,12 @@ async def sync_pool(cfg: dict, pool: dict) -> list:
                 if res.get("delete_session"):
                     if await delete_dead_session(session_name):
                         removed.append((session_name, f"{res['status']}: {res.get('error_detail', '')}"))
-                elif res["status"] == "frozen":
-                    if await delete_dead_session(session_name, recycle=True):
-                        removed.append((session_name, FROZEN_DETAIL))
-                    else:
-                        res["error_detail"] += "; could not recycle session"
-                        failed.append((session_name, proxy, "frozen", res["error_detail"]))
                 elif res.get("move_session"):
                     if await move_session_aside(session_name, NO_PREMIUM_DIR):
                         moved.append(session_name)
                 else:
+                    if res["status"] == "frozen":
+                        await record_account_day(session_name, failed=1)
                     failed.append((session_name, proxy, res["status"], res.get("error_detail", "")))
                 skipped.append(skipped_account_stats(res))
                 continue
@@ -2705,11 +2699,7 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
             warmup_day_index=sum(1 for d in sending_days.get(account_key(name), ()) if d < today_str),
         )
         if stats["status"] == "frozen":
-            if await _drop_from_pool(pool, name, recycle=True):
-                await alert(
-                    f"🗑 <b>Сессия замороженного аккаунта отправлена в корзину</b> "
-                    f"<code>{esc(account_key(name))}</code>"
-                )
+            await _drop_from_pool(pool, name)
         elif stats.get("delete_session") and await _drop_from_pool(pool, name, delete_session=True):
             await alert(
                 f"🗑 <b>Удалена нерабочая сессия</b> <code>{esc(account_key(name))}</code>\n"

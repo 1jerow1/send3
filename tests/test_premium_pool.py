@@ -121,6 +121,13 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         for path in paths:
             path.replace(self.bin / path.name)
 
+    def make_sqlite_session(self):
+        self.session.unlink()
+        with closing(sqlite3.connect(self.session)) as db:
+            with db:
+                db.execute("CREATE TABLE sessions (auth_key BLOB)")
+                db.execute("INSERT INTO sessions VALUES (?)", (b"test key",))
+
     async def test_moves_session_when_connected_account_loses_premium(self):
         await self.broadcast.sync_pool({}, self.pool)
         self.assertIn(self.name, self.pool)
@@ -135,14 +142,32 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["status"] for row in skipped], ["no_premium"])
         self.assertEqual(self.alerts.await_args.args[2], [self.name])
 
-    async def test_recycles_session_when_durova_lookup_reports_frozen(self):
+    async def test_frozen_lookup_keeps_session_until_a_completed_day_without_sends(self):
+        b = self.broadcast
         self.client.resolve_username_error = FrozenMethodInvalidError(request=None)
+        self.make_sqlite_session()
+        noon = datetime(2026, 12, 6, 12)
+        with patch.object(b, "datetime", wraps=datetime) as clock, patch.object(b, "alert", new=AsyncMock()):
+            clock.now.return_value = noon
+            await b.record_account_day(self.name, sent=1)
+            skipped = await b.sync_pool({}, self.pool)
+            await b.delete_idle_sessions({}, self.pool)
 
-        skipped = await self.broadcast.sync_pool({}, self.pool)
+            self.assertTrue(self.session.is_file())
+            self.assertEqual([row["status"] for row in skipped], ["frozen"])
+            self.assertEqual(b._load_account_daily()["account"]["2026-12-06"], {"sent": 1, "failed": 1})
 
-        self.assertFalse(self.session.exists())
-        self.assertTrue((self.bin / self.session.name).is_file())
-        self.assertEqual([row["status"] for row in skipped], ["frozen"])
+            clock.now.return_value = noon + timedelta(days=1)
+            await b.delete_idle_sessions({}, self.pool)
+            self.assertTrue(self.session.is_file())
+            await b.record_account_day(self.name, failed=1)
+            await b.delete_idle_sessions({}, self.pool)
+            self.assertTrue(self.session.is_file())
+
+            clock.now.return_value = noon + timedelta(days=2)
+            await b.delete_idle_sessions({}, self.pool)
+            self.assertFalse(self.session.exists())
+            self.assertTrue((self.bin / self.session.name).is_file())
 
     async def test_successful_durova_lookup_allows_premium_check_without_app_config(self):
         self.client.resolve_username_error = None
@@ -154,7 +179,7 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.target.is_file())
         self.assertEqual([row["status"] for row in skipped], ["no_premium"])
 
-    async def test_recycles_connected_frozen_session_before_premium_check(self):
+    async def test_disconnects_frozen_session_before_premium_check(self):
         await self.broadcast.sync_pool({}, self.pool)
         self.client.frozen = True
         self.client.premium = None
@@ -164,22 +189,18 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         skipped = await self.broadcast.sync_pool({}, self.pool)
 
         self.assertFalse(self.pool)
-        self.assertFalse(self.session.exists())
+        self.assertFalse(self.client.connected)
+        self.assertTrue(self.session.is_file())
+        self.assertTrue(journal.is_file())
         self.assertFalse(self.target.exists())
-        self.assertEqual((self.bin / self.session.name).read_bytes(), b"test session")
-        self.assertEqual((self.bin / journal.name).read_bytes(), b"test sidecar")
         self.assertEqual([row["status"] for row in skipped], ["frozen"])
-        self.assertEqual(self.alerts.await_args.args[1][0][0], self.name)
+        self.assertEqual(self.alerts.await_args.args[1], [])
 
-    async def test_recycles_frozen_session_on_first_connection(self):
+    async def test_records_frozen_session_on_first_connection(self):
         b = self.broadcast
         self.locks.close()
         self.pool.clear()
-        self.session.unlink()
-        with closing(sqlite3.connect(self.session)) as db:
-            with db:
-                db.execute("CREATE TABLE sessions (auth_key BLOB)")
-                db.execute("INSERT INTO sessions VALUES (?)", (b"test key",))
+        self.make_sqlite_session()
         self.client.frozen = True
         self.client.connected = False
         device = dict.fromkeys(("device_model", "system_version", "app_version", "lang_code"), "test")
@@ -189,31 +210,32 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
             skipped = await b.sync_pool({"api_id": 1, "api_hash": "test"}, self.pool)
 
         self.assertFalse(self.pool)
-        self.assertFalse(self.session.exists())
-        self.assertTrue((self.bin / self.session.name).is_file())
+        self.assertTrue(self.session.is_file())
         self.assertEqual([row["status"] for row in skipped], ["frozen"])
+        today = date.today().isoformat()
+        self.assertEqual(b._load_account_daily()["account"][today], {"sent": 0, "failed": 1})
 
-    async def test_recycles_session_when_profile_returns_frozen_error(self):
+    async def test_keeps_session_when_profile_returns_frozen_error(self):
         self.client.profile_error = FrozenMethodInvalidError(request=None)
 
         skipped = await self.broadcast.sync_pool({}, self.pool)
 
-        self.assertFalse(self.session.exists())
-        self.assertTrue((self.bin / self.session.name).is_file())
+        self.assertTrue(self.session.is_file())
         self.assertEqual([row["status"] for row in skipped], ["frozen"])
 
     async def test_leaves_file_when_recycle_bin_unavailable(self):
-        self.client.frozen = True
-        with patch.object(self.broadcast, "recycle_files", side_effect=OSError("bin unavailable")):
-            skipped = await self.broadcast.sync_pool({}, self.pool)
+        b = self.broadcast
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        history = {"account": {yesterday: {"sent": 0, "failed": 1}}}
+        b.save_json_map(b.ACCOUNT_DAILY_PATH, history)
+        with patch.object(b, "recycle_files", side_effect=OSError("bin unavailable")):
+            await b.delete_idle_sessions({}, self.pool)
 
         self.assertFalse(self.pool)
         self.assertTrue(self.session.exists())
-        self.assertEqual([row["status"] for row in skipped], ["frozen"])
-        self.assertEqual(self.alerts.await_args.args[1], [])
-        self.assertEqual(self.alerts.await_args.args[3][0][2], "frozen")
+        self.assertEqual(b._load_account_daily(), history)
 
-    async def test_recycles_session_when_frozen_is_reported_during_sending(self):
+    async def test_disconnects_frozen_session_during_sending_and_keeps_file(self):
         b = self.broadcast
         b.FRIENDS_PATH.write_text("@example_target", encoding="utf-8")
         frozen = {
@@ -229,8 +251,8 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
             await b.run_cycle({}, self.pool, [])
 
         self.assertFalse(self.pool)
-        self.assertFalse(self.session.exists())
-        self.assertTrue((self.bin / self.session.name).is_file())
+        self.assertFalse(self.client.connected)
+        self.assertTrue(self.session.is_file())
         report = json.loads((b.REPORTS_DIR / "latest.json").read_text(encoding="utf-8"))
         self.assertEqual(report["accounts_connected"], 0)
         self.assertEqual(report["accounts_restricted"], 1)
@@ -299,7 +321,9 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.target.exists())
 
     async def test_partial_recycle_leaves_session_discoverable(self):
-        self.client.frozen = True
+        b = self.broadcast
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        b.save_json_map(b.ACCOUNT_DAILY_PATH, {"account": {yesterday: {"sent": 0, "failed": 1}}})
         journal = self.session.with_name(self.session.name + "-journal")
         journal.write_bytes(b"test sidecar")
 
@@ -307,8 +331,8 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
             self.recycle(paths[:1])
             raise OSError("partial success")
 
-        with patch.object(self.broadcast, "recycle_files", side_effect=recycle_one_file):
-            await self.broadcast.sync_pool({}, self.pool)
+        with patch.object(b, "recycle_files", side_effect=recycle_one_file):
+            await b.delete_idle_sessions({}, self.pool)
 
         self.assertTrue(self.session.exists())
         self.assertFalse(journal.exists())
@@ -319,7 +343,7 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         yesterday = (date.today() - timedelta(days=1)).isoformat()
         b.save_json_map(b.ACCOUNT_DAILY_PATH, {"account": {yesterday: {"sent": 0, "failed": 1}}})
         with patch.object(b, "alert", new=AsyncMock()):
-            await b.delete_idle_sessions({"idle_session_days": 1}, self.pool)
+            await b.delete_idle_sessions({}, self.pool)
 
         self.assertFalse(self.session.exists())
         self.assertTrue((self.bin / self.session.name).exists())
