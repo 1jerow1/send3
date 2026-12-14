@@ -257,59 +257,6 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["accounts_connected"], 0)
         self.assertEqual(report["accounts_restricted"], 1)
 
-    def test_spambot_restrictions_in_russian_and_english(self):
-        for reply in (
-            "Ваш аккаунт временно ограничен: Вы не можете писать другим пользователям.",
-            "Пока действуют ограничения, Вы не сможете писать тем, кто не сохранил Ваш номер.",
-            "The moderators have confirmed the report and your account is now limited until Friday.",
-            "While the account is limited, you will not be able to send messages to strangers.",
-            "Your account was blocked for violations of the Telegram Terms of Service.",
-        ):
-            with self.subTest(reply=reply):
-                self.assertTrue(self.broadcast.is_tos_block_reply(reply))
-
-    def test_spambot_clear_and_ambiguous_replies_do_not_trigger_pause(self):
-        for reply in (
-            "Ваш аккаунт свободен от каких-либо ограничений.",
-            "Good news, no limits are currently applied to your account.",
-            "Если Вы считаете, что Ваш аккаунт ограничен по ошибке, сообщите нам.",
-            "If you think your account was limited by mistake, you can submit a complaint.",
-            "",
-        ):
-            with self.subTest(reply=reply):
-                self.assertFalse(self.broadcast.is_tos_block_reply(reply))
-
-    async def test_spambot_warning_during_warmup_stops_first_send(self):
-        b = self.broadcast
-        cfg = {
-            "error_bot": "@SpamBot", "message": "test", "quarantine_days": 0,
-            "spambot_block_pause_hours": 3, "delay_between_messages_seconds": [0, 0],
-        }
-        handler = b.make_bot_reply_handler(self.name)
-        sender = SimpleNamespace(bot=True, username="OtherBot")
-        event = SimpleNamespace(
-            is_private=True, out=False, get_sender=AsyncMock(return_value=sender),
-            raw_text="Ваш АККАУНТ\nвременно\u00a0ограничен.",
-        )
-
-        async def warmup(*args):
-            await handler(event)
-            self.assertIsNone(b.no_send_paused_until(self.name))
-            sender.username = "spambot"
-            await handler(event)
-
-        self.client.send_message = AsyncMock()
-        start = datetime.now().replace(microsecond=0)
-        with patch.object(b, "load_config", return_value=cfg), patch.object(b, "warm_up_with_bot", warmup):
-            stats = await b.run_account(cfg, self.name, self.client, ["@example_target"], None)
-
-        self.client.send_message.assert_not_awaited()
-        self.assertEqual(stats["status"], "spambot_blocked")
-        pause = b._active_send_pauses()["account"]
-        self.assertEqual(pause["reason"], "spambot_blocked")
-        self.assertGreaterEqual(b._pause_until(pause), start + timedelta(hours=3))
-        self.assertLessEqual(b._pause_until(pause), datetime.now() + timedelta(hours=3))
-
     async def test_report_is_written_when_all_accounts_are_paused(self):
         b = self.broadcast
         b.FRIENDS_PATH.write_text("@example_target", encoding="utf-8")

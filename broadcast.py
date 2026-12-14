@@ -345,20 +345,16 @@ def make_autoreply_handler(session_name: str):
     return handler
 
 
-# Только явные сообщения о действующем ограничении. В ответах без ограничений
-# и в инструкциях по обжалованию тоже встречаются слова «ограничен» и «limited».
-SPAMBOT_RESTRICTION_PHRASES = (
-    "ваш аккаунт временно ограничен",
-    "пока действуют ограничения, вы не сможете писать",
-    "your account is now limited",
-    "while the account is limited, you will not be able to send messages",
+# Ответ @SpamBot о блокировке по жалобам пользователей: после него аккаунт
+# уходит на паузу spambot_block_pause_hours (по умолчанию 12 ч).
+TOS_BLOCK_PHRASES = (
     "was blocked for violations of the telegram terms of service",
 )
 
 
 def is_tos_block_reply(text: str) -> bool:
-    normalized = " ".join(text.casefold().split())
-    return any(phrase in normalized for phrase in SPAMBOT_RESTRICTION_PHRASES)
+    low = text.lower()
+    return any(p in low for p in TOS_BLOCK_PHRASES)
 
 
 def make_bot_reply_handler(session_name: str):
@@ -395,7 +391,7 @@ def make_bot_reply_handler(session_name: str):
                 hours = cfg.get("spambot_block_pause_hours", 12)
                 until = await set_no_send_pause(session_name, hours, reason="spambot_blocked")
                 log.warning(
-                    "[%s] %s сообщил об ограничении аккаунта – пауза рассылки на %s ч, до %s",
+                    "[%s] %s: аккаунт заблокирован за нарушение ToS — пауза рассылки на %sч, до %s",
                     session_name, bot_username, hours, until.strftime("%d.%m %H:%M"),
                 )
         except Exception as e:
@@ -1485,7 +1481,7 @@ async def run_account(
         paused_by_bot = False
         for friend in friends:
             # Пауза могла появиться уже во время рассылки: её ставит обработчик
-            # ответа @SpamBot об ограничении (см. make_bot_reply_handler).
+            # ответа @SpamBot (блокировка за нарушение ToS, см. make_bot_reply_handler).
             # Ответ на стартовый /start приходит, пока идёт ожидание в
             # warm_up_with_bot, — поэтому проверка и перед первым сообщением.
             paused_until = no_send_paused_until(session_name)
