@@ -1419,14 +1419,6 @@ async def run_account(
             "max_consecutive_failures", cfg.get("max_consecutive_bot_errors", 50)
         )
         consecutive_failures = 0
-        # PeerFloodError = спам-ограничение на весь аккаунт: пока оно висит, каждая
-        # следующая попытка тоже упадёт и лишь добавит сигналов «спамер». Поэтому
-        # для неё свой, короткий лимит. Обнуляется только успешной отправкой —
-        # ошибки получателей между PeerFlood'ами (юзернейм не существует и т.п.)
-        # ничего не говорят о том, снято ли ограничение.
-        max_consecutive_peer_flood = cfg.get("max_consecutive_peer_flood", 10)
-        consecutive_peer_flood = 0
-        peer_flood_stop = False
         username_invalid_pause = cfg.get("username_invalid_pause_seconds", 2)
 
         async def note_failure(friend, error, *, notify: bool) -> bool:
@@ -1518,7 +1510,6 @@ async def run_account(
                 sent += 1
                 total_sent += 1
                 consecutive_failures = 0
-                consecutive_peer_flood = 0
             except FrozenMethodInvalidError:
                 stats["errors"] += 1
                 stats["status"] = "frozen"
@@ -1588,26 +1579,20 @@ async def run_account(
                 await asyncio.sleep(wait_time)
                 continue
             except PeerFloodError as e:
+                stats["status"] = "peer_flood"
                 stats["errors"] += 1
                 stats["peer_flood_events"] += 1
+                stats["sent_this_run"] = total_sent
+                # Сохраняем паузу до обращения к боту, даже если ранее были успешные отправки.
+                until = await set_no_send_pause(session_name, cfg.get("no_send_pause_hours", 24), reason="peer_flood")
                 log.critical(
-                    "[%s] PeerFloodError — Telegram считает аккаунт спамером", session_name
+                    "[%s] PeerFloodError – рассылка приостановлена до %s",
+                    session_name, until.strftime("%d.%m %H:%M"),
                 )
+                await set_inflight(session_name, None)
                 await record_account_day(session_name, failed=1)
-                if await note_failure(friend, e, notify=True):
-                    break
-                consecutive_peer_flood += 1
-                if consecutive_peer_flood >= max_consecutive_peer_flood:
-                    peer_flood_stop = True
-                    log.critical(
-                        "[%s] %s PeerFloodError подряд без единой успешной отправки — "
-                        "останавливаю рассылку аккаунта",
-                        session_name, consecutive_peer_flood,
-                    )
-                    break
-                log.info("[%s] Жду %s секунд перед продолжением", session_name, wait_after_error)
-                await asyncio.sleep(wait_after_error)
-                continue
+                await notify_error_bot(client, cfg, session_name, friend, e)
+                return stats
             except UsernameInvalidError as e:
                 # USERNAME_INVALID из ResolveUsernameRequest — проблема получателя, а не
                 # сбой аккаунта: не ошибка, без уведомления бота, не идёт в серию неудач
@@ -1674,11 +1659,6 @@ async def run_account(
         await set_inflight(session_name, None)
 
         stats["sent_this_run"] = total_sent
-        # До перезаписи статуса на peer_flood ниже — иначе серия из
-        # max_consecutive_failures ошибок с PeerFlood'ами внутри не вела бы на паузу.
-        too_many_errors = stats["status"] == "too_many_consecutive_errors"
-        if stats["peer_flood_events"] > 0 and not paused_by_bot:
-            stats["status"] = "peer_flood"
         if paused_by_bot:
             # Пауза уже стоит (12 ч от ответа бота) — не перезаписываем её
             # стандартной no_send_pause_hours ниже.
@@ -1697,19 +1677,14 @@ async def run_account(
         # Пытался отправлять, но не вышло ни одного сообщения — аккаунт уходит
         # на паузу (no_send_pause_hours, по умолчанию сутки): рассылку не
         # начинает, но остаётся на связи, автоответ работает.
-        # Серия из max_consecutive_failures ошибок подряд или из
-        # max_consecutive_peer_flood PeerFlood'ов подряд тоже ведёт на паузу, даже
-        # если в начале цикла что-то успело уйти.
-        if (attempts > 0 and total_sent == 0) or too_many_errors or peer_flood_stop:
-            if peer_flood_stop:
-                reason = f"{consecutive_peer_flood} PeerFloodError подряд"
-            elif too_many_errors:
+        too_many_errors = stats["status"] == "too_many_consecutive_errors"
+        if (attempts > 0 and total_sent == 0) or too_many_errors:
+            if too_many_errors:
                 reason = f"{max_consecutive_failures} ошибок подряд"
             else:
                 reason = "За цикл не удалось отправить ни одного сообщения"
             pause_hours = cfg.get("no_send_pause_hours", 24)
-            restricted = peer_flood_stop or (total_sent == 0 and stats["peer_flood_events"] > 0)
-            until = await set_no_send_pause(session_name, pause_hours, reason="peer_flood" if restricted else None)
+            until = await set_no_send_pause(session_name, pause_hours)
             log.warning(
                 "[%s] %s (попыток: %s) — пауза рассылки на %sч, до %s",
                 session_name, reason,
@@ -2658,8 +2633,7 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
     log.info("Загружено друзей для рассылки: %s", len(friends))
     log.info("Рабочих аккаунтов: %s", len(pool))
 
-    # Аккаунты на паузе после пустого цикла друзей не получают — чтобы их доля
-    # списка не пропадала зря, а ушла остальным.
+    # Исключаем аккаунты на паузе до распределения получателей.
     active = []
     for name in sorted(pool):
         r = pool[name]
@@ -2668,7 +2642,7 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
             active.append(r)
             continue
         log.info(
-            "[%s] На паузе после цикла без отправок — до %s, рассылку не начинаю (автоответ работает)",
+            "[%s] Рассылка на паузе до %s (автоответ работает)",
             r["session_name"], until.strftime("%d.%m %H:%M"),
         )
         skipped = skipped + [{

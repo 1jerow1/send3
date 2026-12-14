@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from telethon.errors import FrozenMethodInvalidError, UsernameNotOccupiedError
+from telethon.errors import FrozenMethodInvalidError, PeerFloodError, UsernameNotOccupiedError
 from telethon.tl.functions.contacts import ResolveUsernameRequest
 from telethon.tl.functions.help import GetAppConfigRequest
 from telethon.tl.functions.updates import GetStateRequest
@@ -256,6 +256,56 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         report = json.loads((b.REPORTS_DIR / "latest.json").read_text(encoding="utf-8"))
         self.assertEqual(report["accounts_connected"], 0)
         self.assertEqual(report["accounts_restricted"], 1)
+
+    async def test_first_peer_flood_pauses_even_after_success_and_skips_next_cycle(self):
+        b = self.broadcast
+        cfg = {
+            "message": "test", "quarantine_days": 0, "max_consecutive_peer_flood": 10,
+            "no_send_pause_hours": 12, "delay_between_messages_seconds": [0, 0],
+            "wait_after_error_seconds": 0,
+        }
+        self.client.send_message = AsyncMock(side_effect=[None, PeerFloodError(request=None), None])
+        start = datetime.now().replace(microsecond=0)
+        with patch.object(b, "notify_error_bot", new=AsyncMock()) as notify:
+            stats = await b.run_account(cfg, self.name, self.client, ["@one", "@two", "@three"], None)
+
+        self.assertEqual(self.client.send_message.await_count, 2)
+        notify.assert_awaited_once()
+        self.assertEqual(stats["status"], "peer_flood")
+        self.assertEqual(stats["sent_this_run"], 1)
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual(stats["peer_flood_events"], 1)
+        self.assertNotIn("account", b.load_json_map(b.INFLIGHT_PATH))
+        pause = b._active_send_pauses()["account"]
+        self.assertEqual(pause["reason"], "peer_flood")
+        self.assertGreaterEqual(b._pause_until(pause), start + timedelta(hours=12))
+        self.assertLessEqual(b._pause_until(pause), datetime.now() + timedelta(hours=12))
+        self.assertIsNone(b.no_send_paused_until("other"))
+
+        b.FRIENDS_PATH.write_text("@example_target", encoding="utf-8")
+        with patch.multiple(b, run_account=AsyncMock(), alert=AsyncMock(), resolve_alert=AsyncMock()):
+            await b.run_cycle(cfg, self.pool, [])
+            b.run_account.assert_not_awaited()
+        report = json.loads((b.REPORTS_DIR / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["accounts_restricted"], 1)
+        self.assertTrue(self.client.is_connected())
+
+    async def test_peer_flood_on_first_attempt_takes_priority_over_generic_failure_limit(self):
+        b = self.broadcast
+        cfg = {"message": "test", "quarantine_days": 0, "max_consecutive_failures": 1}
+        self.client.send_message = AsyncMock(side_effect=PeerFloodError(request=None))
+
+        async def check_pause(*args):
+            self.assertEqual(b._active_send_pauses()["account"]["reason"], "peer_flood")
+
+        with patch.object(b, "notify_error_bot", side_effect=check_pause) as notify:
+            stats = await b.run_account(cfg, self.name, self.client, ["@one", "@two"], None)
+
+        notify.assert_awaited_once()
+        self.client.send_message.assert_awaited_once()
+        self.assertEqual(stats["status"], "peer_flood")
+        self.assertEqual(stats["sent_this_run"], 0)
+        self.assertEqual(b._load_account_daily()["account"][date.today().isoformat()]["failed"], 1)
 
     async def test_report_is_written_when_all_accounts_are_paused(self):
         b = self.broadcast
