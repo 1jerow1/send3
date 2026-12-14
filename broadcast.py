@@ -43,6 +43,7 @@ from telethon.tl.functions.messages import (
 from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.types import InputReplyToMessage, JsonNumber, JsonObject, ReactionEmoji, UpdateMessageID
 
+import account_activity
 import bot_alerts
 from bot_alerts import esc, write_json
 from clients import client_arg, client_dir
@@ -138,6 +139,7 @@ DEFAULT_IDLE_SESSION_DAYS = 1
 INVALID_PATH = BASE_DIR / "invalid_friends.json"
 REPORT_STATE_PATH = BASE_DIR / "report_state.json"
 WARMUP_PATH = BASE_DIR / "warmup_state.json"
+ACTIVITY_PATH = BASE_DIR / "account_activity.json"
 PROXY_ASSIGN_PATH = BASE_DIR / "proxy_assignments.json"
 DEVICE_PROFILES_PATH = BASE_DIR / "device_profiles.json"
 AUTOREPLIED_PATH = BASE_DIR / "autoreplied.json"
@@ -261,7 +263,7 @@ async def _mark_autoreplied(session_name: str, user_id: int, username: str | Non
         write_json(AUTOREPLIED_PATH, data)
 
 
-def make_autoreply_handler(session_name: str):
+def make_autoreply_handler(session_name: str, pool: dict):
     """Строит обработчик NewMessage(incoming=True) для одного аккаунта.
 
     На каждое входящее в личке от живого человека (не группы/каналы, не боты,
@@ -290,6 +292,10 @@ def make_autoreply_handler(session_name: str):
                 return
             sender = await event.get_sender()
             if sender is None or getattr(sender, "bot", False) or getattr(sender, "is_self", False):
+                return
+
+            # Внутренние диалоги не должны вызывать автоответ или пересылку в отчёты.
+            if account_activity.is_internal_message(cfg.get("account_activity"), pool, sender.id, event.raw_text):
                 return
 
             # Уведомление команды в группу отчётов — на каждое входящее, независимо
@@ -1088,6 +1094,12 @@ async def get_device_profile(session_name: str) -> dict:
         return profiles[key]
 
 
+def account_hours(cfg: dict, day_index: int) -> dict:
+    if day_index < cfg.get("new_account_days", 7) and cfg.get("new_account_active_hours"):
+        return {**cfg, "active_hours": cfg["new_account_active_hours"]}
+    return cfg
+
+
 def is_within_active_hours(cfg: dict, device: dict) -> bool:
     """Сейчас ли для этого аккаунта «дневное» время, когда можно слать сообщения.
 
@@ -1281,6 +1293,7 @@ async def connect_account(cfg: dict, session_name: str, proxy: dict | None) -> d
             return result
 
         result["client"] = client
+        result["me"] = me
         return result
 
     connect_timeout = cfg.get("connect_timeout_seconds", 30)
@@ -1381,9 +1394,7 @@ async def run_account(
         # Первую неделю (new_account_days с первого подключения, по календарю, как
         # карантин) аккаунт шлёт только в узкое окно new_account_active_hours,
         # дальше — в обычное active_hours.
-        hours_cfg = cfg
-        if day_index < cfg.get("new_account_days", 7) and cfg.get("new_account_active_hours"):
-            hours_cfg = {**cfg, "active_hours": cfg["new_account_active_hours"]}
+        hours_cfg = account_hours(cfg, day_index)
         if not is_within_active_hours(hours_cfg, device):
             log.info(
                 "[%s] Сейчас вне активных часов (active_hours=%s, сдвиг %+d мин, день аккаунта %s) — "
@@ -2346,10 +2357,12 @@ async def delete_idle_sessions(cfg: dict, pool: dict) -> None:
         )
 
 
-async def connected_account_status(client: TelegramClient) -> str:
+async def connected_account_status(entry: dict) -> str:
+    client = entry["client"]
     if await is_frozen(client):
         return "frozen"
     me = await client.get_me()
+    entry["me"] = me
     return "no_premium" if me is not None and not me.premium else "ok"
 
 
@@ -2391,13 +2404,14 @@ async def sync_pool(cfg: dict, pool: dict) -> list:
     for session_name, entry in list(pool.items()):
         client = entry["client"]
         try:
+            entry.pop("me", None)  # Для диалогов используем только текущую проверку аккаунта.
             if not client.is_connected():
                 log.warning("[%s] Соединение потеряно, пробую вернуть клиента", session_name)
                 await asyncio.wait_for(client.connect(), timeout=timeout)
                 log.info("[%s] Клиент восстановлен", session_name)
             revoked = await asyncio.wait_for(auth_is_revoked(client, session_name), timeout=timeout)
             status = "auth_revoked" if revoked else await asyncio.wait_for(
-                connected_account_status(client), timeout=timeout,
+                connected_account_status(entry), timeout=timeout,
             )
         except REVOKED_SESSION_ERRORS:
             status = "auth_revoked"
@@ -2503,7 +2517,7 @@ async def sync_pool(cfg: dict, pool: dict) -> list:
             client = res["client"]
             try:
                 client.add_event_handler(
-                    make_autoreply_handler(session_name),
+                    make_autoreply_handler(session_name, pool),
                     events.NewMessage(incoming=True),
                 )
                 client.add_event_handler(
@@ -2526,6 +2540,7 @@ async def sync_pool(cfg: dict, pool: dict) -> list:
                 "session_name": session_name,
                 "client": client,
                 "proxy": res["proxy"],
+                "me": res["me"],
                 "presence_task": presence_task,
                 "session_lock": locks.pop_all(),
             }
@@ -2575,6 +2590,87 @@ async def alert_pool_events(
         await resolve_alert("no_proxy_capacity", "✅ Прокси снова хватает всем аккаунтам")
 
 
+async def run_account_activity(cfg: dict, pool: dict, skipped: list) -> dict | None:
+    raw = cfg.get("account_activity")
+    if not isinstance(raw, dict) or raw.get("enabled") is not True:
+        return None
+
+    stats = dict(messages=0, joined=0, requests=0, read=0, reactions=0, errors=0)
+    try:
+        settings = account_activity.Settings.parse(raw)
+        state = load_json_map(ACTIVITY_PATH)
+    except (ValueError, RuntimeError) as exc:
+        log.error("Пропускаю действия аккаунтов: %s", exc)
+        stats["errors"] += 1
+        return stats
+
+    accounts = {}
+    for name, entry in pool.items():
+        me = entry.get("me")
+        if not me or not entry["client"].is_connected() or no_send_paused_until(name):
+            continue
+        day = await get_account_day_index(name)
+        if day < cfg.get("quarantine_days", 2):
+            continue
+        if is_within_active_hours(account_hours(cfg, day), await get_device_profile(name)):
+            accounts.setdefault(me.id, entry)
+
+    try:
+        turns = account_activity.plan_dialogs(state, accounts, settings.dialogs, datetime.now().date().isoformat())
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        log.error("Пропускаю диалоги: неверная запись в %s (%s)", ACTIVITY_PATH.name, exc)
+        stats["errors"] += 1
+        turns = {}
+    visit = settings.channels and (settings.join or settings.read or settings.reactions)
+
+    def save():
+        save_json_map(ACTIVITY_PATH, state)
+
+    async def perform(uid, entry):
+        name, client = entry["session_name"], entry["client"]
+        for action in ("dialog", "channel"):
+            if no_send_paused_until(name):
+                return
+            try:
+                async with asyncio.timeout(cfg.get("connect_timeout_seconds", 30)):
+                    if action == "dialog" and uid in turns:
+                        await account_activity.send_line(client, turns[uid], save)
+                        stats["messages"] += 1
+                    elif action == "channel" and visit:
+                        progress = state.setdefault("channels", {}).setdefault(str(uid), {})
+                        await account_activity.visit_channel(client, settings, progress, stats)
+            except (FloodWaitError, PeerFloodError) as exc:
+                stats["errors"] += 1
+                if isinstance(exc, FloodWaitError):
+                    reason, hours = "flood_wait", (exc.seconds + 1) / 3600
+                else:
+                    reason, hours = "peer_flood", cfg.get("no_send_pause_hours", 24)
+                until = await set_no_send_pause(name, hours, reason=reason)
+                log.warning("[%s] %s: %s, пауза до %s", name, action, reason, until)
+                return
+            except (FrozenMethodInvalidError, *REVOKED_SESSION_ERRORS) as exc:
+                stats["errors"] += 1
+                frozen = isinstance(exc, FrozenMethodInvalidError)
+                if frozen:
+                    await record_account_day(name, failed=1)
+                skipped.append(skipped_account_stats({
+                    **entry, "status": "frozen" if frozen else "auth_revoked", "error_detail": type(exc).__name__,
+                }))
+                await _drop_from_pool(pool, name, delete_session=not frozen)
+                log.error("[%s] %s: %s, сессия отключена", name, action, type(exc).__name__)
+                return
+            except Exception as exc:
+                stats["errors"] += 1
+                log.warning("[%s] %s: %s", name, action, exc)
+
+    async with asyncio.TaskGroup() as tasks:
+        for uid, entry in accounts.items():
+            tasks.create_task(perform(uid, entry))
+    save()
+    log.info("Действия аккаунтов: %s", stats)
+    return stats
+
+
 async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
     """Один проход рассылки по уже подключённым аккаунтам из пула."""
     # До фильтра по sent_friends.json: прерванная отправка прошлого процесса
@@ -2586,12 +2682,16 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
     _load_state()
     _load_warmup_state()
     _load_no_send_pause()
+    activity = await run_account_activity(cfg, pool, skipped)
+    if not pool:
+        write_report(skipped, pool, activity)
+        return
     friends = load_friends(FRIENDS_PATH)
     if not friends:
         log.warning("Список друзей пуст (%s), отправлять некому", FRIENDS_PATH.name)
         await alert(f"📭 <b>{FRIENDS_PATH.name} пуст</b> — рассылать некому.",
                     key="no_recipients", cooldown_hours=24, fingerprint="empty")
-        write_report(skipped, pool)
+        write_report(skipped, pool, activity)
         return
 
     invalid_min_attempts = cfg.get("invalid_username_min_attempts", 1)
@@ -2627,7 +2727,7 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
             f"(отправлено: {len(already_sent_here)}, невалидных: {len(invalid_skipped)}). Залей новую базу.",
             key="no_recipients", cooldown_hours=24, fingerprint="exhausted",
         )
-        write_report(skipped, pool)
+        write_report(skipped, pool, activity)
         return
     await resolve_alert("no_recipients", f"✅ В {FRIENDS_PATH.name} снова есть кому рассылать: {len(friends)}")
     log.info("Загружено друзей для рассылки: %s", len(friends))
@@ -2660,7 +2760,7 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
             f"⏸ <b>Все {len(pool)} аккаунтов на паузе</b> – рассылка возобновится после окончания паузы.",
             key="all_paused", cooldown_hours=12,
         )
-        write_report(skipped, pool)
+        write_report(skipped, pool, activity)
         return
     await resolve_alert("all_paused", "▶️ Аккаунты вышли с паузы — рассылка идёт")
 
@@ -2690,10 +2790,10 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
     for result in results:
         if isinstance(result, BaseException):
             raise result
-    write_report(results + skipped, pool)
+    write_report(results + skipped, pool, activity)
 
 
-def write_report(results: list, pool: dict) -> None:
+def write_report(results: list, pool: dict, activity: dict | None = None) -> None:
     # window_limit / quarantine / quiet_hours — аккаунт полностью жив (на связи,
     # автоответ работает), просто в этом цикле осознанно не слал: упёрся в
     # 12-часовой лимит, ещё не отбыл карантин, или сейчас его тихие часы.
@@ -2729,6 +2829,9 @@ def write_report(results: list, pool: dict) -> None:
         "recipients_sent_all_time": len(sent_recipients),
         "accounts": results,
     }
+
+    if activity is not None:
+        report["account_activity"] = activity
 
     REPORTS_DIR.mkdir(exist_ok=True)
     report_path = REPORTS_DIR / f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"

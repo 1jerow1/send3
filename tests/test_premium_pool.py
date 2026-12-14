@@ -11,11 +11,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from telethon.errors import FrozenMethodInvalidError, PeerFloodError, UsernameNotOccupiedError
+from telethon.errors import FloodWaitError, FrozenMethodInvalidError, PeerFloodError, UsernameNotOccupiedError
 from telethon.tl.functions.contacts import ResolveUsernameRequest
 from telethon.tl.functions.help import GetAppConfigRequest
 from telethon.tl.functions.updates import GetStateRequest
-from telethon.tl.types import JsonNumber, JsonObject, JsonObjectValue, User
+from telethon.tl.types import InputPeerUser, JsonNumber, JsonObject, JsonObjectValue, User
 
 import clients
 import session_locks
@@ -306,6 +306,106 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["status"], "peer_flood")
         self.assertEqual(stats["sent_this_run"], 0)
         self.assertEqual(b._load_account_daily()["account"][date.today().isoformat()]["failed"], 1)
+
+    async def test_dialog_continues_across_cycles_without_recipients(self):
+        b = self.broadcast
+        cfg = {"quarantine_days": 0, "account_activity": {"enabled": True, "dialogs": [["first", "second"]]}}
+        self.pool[self.name]["me"] = User(id=1)
+        other = ConnectedAccount()
+        self.pool["other"] = {"session_name": "other", "client": other, "proxy": None,
+                              "me": User(id=2, username="example")}
+        for client in (self.client, other):
+            client.get_input_entity = AsyncMock(side_effect=lambda peer: InputPeerUser(peer.user_id, 123))
+            client.send_message = AsyncMock()
+        with patch.object(b, "alert", new=AsyncMock()):
+            await b.run_cycle(cfg, self.pool, [])
+            self.client.send_message.assert_awaited_once_with(
+                InputPeerUser(2, 123), "first", parse_mode=None, link_preview=False,
+            )
+            other.send_message.assert_not_awaited()
+            await b.run_cycle(cfg, self.pool, [])
+            report = b.load_json_map(b.REPORTS_DIR / "latest.json")
+            self.assertEqual(report["account_activity"]["messages"], 1)
+            self.assertEqual(report["recipients_sent_this_run"], 0)
+            await b.run_cycle(cfg, self.pool, [])
+        self.client.send_message.assert_awaited_once()
+        other.send_message.assert_awaited_once_with(
+            InputPeerUser(1, 123), "second", parse_mode=None, link_preview=False,
+        )
+        self.assertFalse(b.SENT_PATH.exists())
+        self.assertFalse(b.ACCOUNT_DAILY_PATH.exists())
+        self.assertNotIn("second", b.ACTIVITY_PATH.read_text(encoding="utf-8"))
+
+    async def test_internal_messages_skip_autoreply_and_report(self):
+        b = self.broadcast
+        self.pool[self.name]["me"] = User(id=1)
+        cfg = {"account_activity": {"enabled": True, "dialogs": [["first", "second"]]},
+               "autoreply_text": "hello"}
+        event = SimpleNamespace(is_private=True, out=False, client=self.client, text="first", raw_text="first",
+                                get_sender=AsyncMock(return_value=User(id=1)))
+        handler = b.make_autoreply_handler("other", self.pool)
+        with patch.object(b, "load_config", return_value=cfg), patch.object(
+            b, "notify_report_group", new=AsyncMock(),
+        ) as notify, patch.object(b, "_load_autoreplied", return_value={}) as history:
+            await handler(event)
+            notify.assert_not_awaited()
+            history.assert_not_called()
+            cfg["autoreply_enabled"] = False
+            event.raw_text = "manual message"
+            await handler(event)
+            notify.assert_awaited_once()
+            event.get_sender.return_value = User(id=99)
+            event.raw_text = "first"
+            await handler(event)
+            self.assertEqual(notify.await_count, 2)
+
+    async def test_channel_activity_respects_quarantine_hours_and_pause(self):
+        b = self.broadcast
+        self.pool[self.name]["me"] = User(id=1)
+        self.client.get_entity = AsyncMock()
+        cfg = {"account_activity": {"channels": ["@example"], "read_channels": True}}
+        self.assertIsNone(await b.run_account_activity(cfg, self.pool, []))
+        self.assertFalse(b.ACTIVITY_PATH.exists())
+        cfg["account_activity"]["enabled"] = True
+        await b.run_account_activity(cfg, self.pool, [])
+        cfg.update(quarantine_days=0, new_account_active_hours=[0, 0])
+        await b.run_account_activity(cfg, self.pool, [])
+        del cfg["new_account_active_hours"]
+        await b.set_no_send_pause(self.name, 1)
+        await b.run_account_activity(cfg, self.pool, [])
+        self.client.get_entity.assert_not_awaited()
+
+    async def test_frozen_during_activity_is_disconnected_before_broadcast(self):
+        b = self.broadcast
+        self.pool[self.name]["me"] = User(id=1)
+        self.client.get_entity = AsyncMock(side_effect=FrozenMethodInvalidError(request=None))
+        cfg = {"quarantine_days": 0,
+               "account_activity": {"enabled": True, "channels": ["@example"], "read_channels": True}}
+        b.FRIENDS_PATH.write_text("@example_target", encoding="utf-8")
+        with patch.object(b, "run_account", new=AsyncMock()) as run:
+            await b.run_cycle(cfg, self.pool, [])
+            run.assert_not_awaited()
+        self.assertFalse(self.pool)
+        self.assertFalse(self.client.is_connected())
+        self.assertTrue(self.session.exists())
+        report = b.load_json_map(b.REPORTS_DIR / "latest.json")
+        self.assertEqual(report["account_activity"]["errors"], 1)
+        self.assertEqual(report["accounts"][0]["status"], "frozen")
+
+    async def test_channel_flood_pauses_broadcast_in_same_cycle(self):
+        b = self.broadcast
+        self.pool[self.name]["me"] = User(id=1)
+        self.client.get_entity = AsyncMock(side_effect=FloodWaitError(request=None, capture=120))
+        cfg = {"quarantine_days": 0,
+               "account_activity": {"enabled": True, "channels": ["@example"], "read_channels": True}}
+        b.FRIENDS_PATH.write_text("@example_target", encoding="utf-8")
+        with patch.multiple(b, run_account=AsyncMock(), alert=AsyncMock(), resolve_alert=AsyncMock()):
+            await b.run_cycle(cfg, self.pool, [])
+            b.run_account.assert_not_awaited()
+        self.assertEqual(b._active_send_pauses()["account"]["reason"], "flood_wait")
+        report = b.load_json_map(b.REPORTS_DIR / "latest.json")
+        self.assertEqual(report["account_activity"]["errors"], 1)
+        self.assertEqual(report["accounts_restricted"], 1)
 
     async def test_report_is_written_when_all_accounts_are_paused(self):
         b = self.broadcast
