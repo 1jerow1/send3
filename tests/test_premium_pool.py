@@ -96,6 +96,7 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(b, "recycle_files", self.recycle, create=True))
         self.enterContext(patch.multiple(
             b,
+            BASE_DIR=base,
             SESSIONS_DIR=sessions,
             NO_PREMIUM_DIR=self.target.parent,
             **{name: base / getattr(b, name).name for name in vars(b) if name.endswith("_PATH")},
@@ -112,6 +113,53 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.pool = {self.name: {
             "session_name": self.name, "client": self.client, "proxy": None, "session_lock": locks,
         }}
+
+    async def test_daily_check_recovers_recent_history_and_blocks_when_no_exact_copy_exists(self):
+        b = self.broadcast
+        with patch.multiple(b, alert=AsyncMock(), resolve_alert=AsyncMock()):
+            await b.mark_friend_sent("@one", self.name)
+            await b.mark_friend_sent("@two", self.name)
+            b.SENT_PATH.write_bytes(b"")
+            self.assertTrue(await b.maintain_backups())
+            self.assertEqual(b.load_sent_friends(), {"@one", "@two"})
+            b.alert.assert_awaited_once()
+            self.assertIn("Восстановлены", b.alert.await_args.args[0])
+            b.SENT_PATH.write_bytes(b"broken")
+            b.state_backups.archive(b.SENT_PATH, date.today().isoformat()).write_bytes(b"broken")
+            self.assertFalse(await b.maintain_backups())
+            self.assertEqual(b.SENT_PATH.read_bytes(), b"broken")
+            self.assertIn("/backups", b.alert.await_args.args[0])
+
+    async def test_backup_failure_prevents_connection_and_cleanup(self):
+        b = self.broadcast
+        b.STATE_PATH.write_bytes(b"")
+        with patch.multiple(b, load_config=lambda: {}, alert=AsyncMock(), delete_idle_sessions=AsyncMock(),
+                            sync_pool=AsyncMock()), patch.object(b.asyncio, "sleep", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                await b.main()
+            b.sync_pool.assert_not_awaited()
+            b.delete_idle_sessions.assert_not_awaited()
+            b.alert.assert_awaited_once()
+
+    async def test_unreadable_activity_does_not_disable_broadcast_or_reset_progress(self):
+        b = self.broadcast
+        b.ACTIVITY_PATH.write_bytes(b"")
+        with patch.object(b, "alert", new=AsyncMock()):
+            self.assertTrue(await b.maintain_backups())
+            stats = await b.run_account_activity({"account_activity": {"enabled": True}}, self.pool, [])
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual(b.ACTIVITY_PATH.read_bytes(), b"")
+
+    async def test_new_file_gets_snapshot_and_corrupt_primary_does_not_replace_valid_backup(self):
+        b = self.broadcast
+        await b.get_account_day_index(self.name)
+        self.assertEqual(b.state_backups.verify(b.WARMUP_PATH, date.today().isoformat()), 1)
+        original = b.WARMUP_PATH.read_bytes()
+        backup = b._map_backup_path(b.WARMUP_PATH)
+        backup.write_bytes(original)
+        b.WARMUP_PATH.write_bytes(b"damaged")
+        b.save_json_map(b.WARMUP_PATH, {"account": "2026-10-10"})
+        self.assertEqual(backup.read_bytes(), original)
 
     def test_no_premium_folder_is_shared_at_project_root(self):
         self.assertEqual(self.configured_no_premium_dir, self.base / "no_premium_sessions")

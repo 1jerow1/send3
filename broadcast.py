@@ -45,6 +45,7 @@ from telethon.tl.types import InputReplyToMessage, JsonNumber, JsonObject, React
 
 import account_activity
 import bot_alerts
+import state_backups
 from bot_alerts import esc, write_json
 from clients import client_arg, client_dir
 from proxies import (
@@ -239,12 +240,7 @@ def pick_autoreply_text(cfg: dict) -> str | None:
 
 
 def _load_autoreplied() -> dict:
-    if not AUTOREPLIED_PATH.exists():
-        return {}
-    try:
-        return json.loads(AUTOREPLIED_PATH.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
+    return load_json_map(AUTOREPLIED_PATH)
 
 
 def _autoreply_key(session_name: str, user_id: int) -> str:
@@ -260,7 +256,7 @@ async def _mark_autoreplied(session_name: str, user_id: int, username: str | Non
         }
         # Пишем через .tmp + атомарный replace, чтобы параллельный обработчик,
         # читающий файл ради дедупа, не наткнулся на обрезанный JSON.
-        write_json(AUTOREPLIED_PATH, data)
+        save_json_map(AUTOREPLIED_PATH, data)
 
 
 def make_autoreply_handler(session_name: str, pool: dict):
@@ -585,20 +581,14 @@ def _map_backup_path(path: Path) -> Path:
 
 
 def load_json_map(path: Path) -> dict:
-    """Читает JSON-объект {ключ: значение} из path, с откатом на path.bak.
-
-    Для sent_friends.json / invalid_friends.json «пустой словарь по умолчанию» —
-    опасно: если рабочий файл побился, вся рассылка уйдёт по второму разу. Поэтому
-    при повреждении сначала пробуем резервную копию, а если и она не годится —
-    кидаем RuntimeError, чтобы цикл прервался и повторился позже, а не разослал
-    сообщения всем заново. Отсутствие обоих файлов — это законный первый запуск,
-    тогда возвращаем {}.
-    """
+    """Защищённые файлы проверяются и восстанавливаются в начале цикла."""
+    if path.name in state_backups.FILES:
+        return state_backups.read_map(path)
     candidates = [p for p in (path, _map_backup_path(path)) if p.exists()]
     for candidate in candidates:
         try:
             text = candidate.read_text(encoding="utf-8")
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             log.error("Не удалось прочитать %s: %s", candidate.name, e)
             continue
         if not text.strip():
@@ -606,7 +596,7 @@ def load_json_map(path: Path) -> dict:
             continue
         try:
             data = json.loads(text)
-        except json.JSONDecodeError as e:
+        except ValueError as e:
             log.error("%s повреждён: %s", candidate.name, e)
             continue
         if not isinstance(data, dict):
@@ -624,20 +614,31 @@ def load_json_map(path: Path) -> dict:
 
 
 def save_json_map(path: Path, data: dict) -> None:
-    """Атомарно перезаписывает path, сохраняя прежнюю версию в path.bak.
-
-    Порядок: копия рабочего файла в .bak, затем запись во временный файл рядом и
-    переименование поверх рабочего (Path.replace атомарен, в т.ч. на Windows).
-    На любом обрыве (падение, кончился диск) хотя бы один из файлов
-    (path или path.bak) остаётся целым и валидным.
-    """
+    """Не затираем исправный .bak нечитаемым или повреждённым файлом."""
+    if path.name in state_backups.FILES:
+        state_backups.validate(path.name, data)
     backup = _map_backup_path(path)
     if path.exists():
         try:
-            backup.write_bytes(path.read_bytes())
-        except OSError as e:
+            old = path.read_bytes()
+            if path.name in state_backups.FILES:
+                state_backups.decode(path.name, old)
+                state_backups.check_history(path, old)
+            elif not isinstance(json.loads(old), dict):
+                raise ValueError("ожидался JSON-объект")
+            state_backups.atomic_bytes(backup, old)
+        except (OSError, ValueError, state_backups.BackupError) as e:
+            if path.name == state_backups.SENT:
+                raise
             log.warning("Не удалось обновить резервную копию %s: %s", backup.name, e)
-    write_json(path, data)
+    if path.name == state_backups.SENT:
+        raw = json.dumps(data, ensure_ascii=False, indent=2).encode()
+        state_backups.checkpoint_sent(path, raw, datetime.now().date().isoformat())
+        state_backups.atomic_bytes(path, raw)
+    else:
+        write_json(path, data)
+        if path.name in state_backups.FILES:
+            state_backups.first_snapshot(path, datetime.now().date().isoformat())
 
 
 def normalize_username(raw: str) -> str:
@@ -2930,6 +2931,37 @@ def no_working_text(skipped: list) -> str:
     return "\n".join(lines)
 
 
+async def maintain_backups() -> bool:
+    """Выполняется до подключения сессий и обработки получателей каждого клиента."""
+    today = datetime.now().date().isoformat()
+    problems = []
+    repaired = []
+    for name in state_backups.FILES:
+        path = BASE_DIR / name
+        try:
+            try:
+                state_backups.protect(path, today)
+            except state_backups.BackupError:
+                source = state_backups.repair(path)
+                repaired.append(f"{name} ({source})")
+                state_backups.protect(path, today)
+        except (OSError, state_backups.BackupError) as exc:
+            problems.append(name)
+            log.error("Ошибка резервирования %s – %s", name, exc)
+    if repaired:
+        log.warning("Восстановлены файлы: %s", repaired)
+        await alert("♻️ Восстановлены файлы – " + esc(", ".join(repaired)))
+    if problems:
+        await alert("⚠️ Проверьте /backups. Проблемные файлы – " + esc(", ".join(problems)),
+                    key="backup_error", cooldown_hours=24, fingerprint=problems)
+        if set(problems) - {"account_activity.json", "autoreplied.json"}:
+            log.error("Рассылка приостановлена до восстановления (%s)", ", ".join(problems))
+            return False
+    else:
+        await resolve_alert("backup_error", "✅ Резервные копии снова в порядке")
+    return True
+
+
 async def main() -> None:
     """Крутит рассылку вечным циклом, не разрывая соединения аккаунтов.
 
@@ -2945,6 +2977,9 @@ async def main() -> None:
             interval = 60
             try:
                 cfg = load_config()
+                if not await maintain_backups():
+                    await asyncio.sleep(interval)
+                    continue
                 # До sync_pool: освободившееся место на прокси достанется
                 # аккаунтам, ждущим прокси, уже в этом же цикле.
                 await delete_idle_sessions(cfg, pool)

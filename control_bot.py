@@ -45,6 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import state_backups
 from bot_alerts import (
     BOT_CHATS_PATH,
     BOT_CONFIG_PATH,
@@ -101,8 +102,9 @@ ENTRIES_CACHE_SECONDS = 60
 BTN_PROXIES = "🌐 Прокси"
 BTN_STATUS = "📊 Статус"
 BTN_BALANCE = "💰 Баланс"
+BTN_BACKUPS = "💾 Копии"
 MAIN_KEYBOARD = {
-    "keyboard": [[{"text": BTN_PROXIES}, {"text": BTN_STATUS}, {"text": BTN_BALANCE}]],
+    "keyboard": [[{"text": BTN_PROXIES}, {"text": BTN_STATUS}, {"text": BTN_BALANCE}], [{"text": BTN_BACKUPS}]],
     "resize_keyboard": True,
     "is_persistent": True,
 }
@@ -590,6 +592,7 @@ HELP_TEXT = (
     "прокси, нет рабочих аккаунтов, удалены сессии, процесс упал.\n\n"
     f"{BTN_PROXIES} – /proxies – сроки прокси и выбор адреса для продления\n"
     f"{BTN_STATUS} – /status – рассылки send3 и autosenderNoPrem\n"
+    f"{BTN_BACKUPS} – /backups – проверка и восстановление файлов\n"
     f"{BTN_BALANCE} — /balance — баланс Proxyline\n"
     "/checkproxies – проверить связь с Telegram через прокси\n"
     "/renew <code>ip</code> [<code>ip</code> …] — продлить конкретные прокси\n\n"
@@ -1059,6 +1062,116 @@ def renew_command(chat_id: int, args: list) -> None:
 # Обработка апдейтов
 # ---------------------------------------------------------------------------
 
+# В callback_data передаём одноразовый токен, а не путь или содержимое копии.
+# Перезапуск бота закрывает все незавершённые диалоги восстановления.
+_backup_actions = {}
+
+
+def backup_button(chat_id, label, action, *args):
+    now = time.monotonic()
+    for key in [k for k, item in _backup_actions.items() if item[0] <= now]:
+        del _backup_actions[key]
+    token = secrets.token_hex(12)
+    _backup_actions[token] = (now + 600, chat_id, action, args)
+    return [{"text": label, "callback_data": "backup:" + token}]
+
+
+def backup_profiles():
+    profiles = [(name, folder) for name, folder, _ in iter_clients()]
+    if (ROOT_DIR / "config.json").is_file():
+        profiles.insert(0, ("send3 / основной", ROOT_DIR))
+    return profiles
+
+
+def backups_view(chat_id):
+    buttons = [backup_button(chat_id, name, "files", folder) for name, folder in backup_profiles()]
+    return "💾 <b>Резервные копии</b>\nВыберите профиль для проверки.", buttons
+
+
+def backup_screen(chat_id, action, folder, filename=None, day=None, signature=None):
+    names = {path: name for name, path in backup_profiles()}
+    if folder not in names:
+        raise state_backups.BackupError("Профиль больше не доступен")
+    lines = [f"💾 <b>{esc(names[folder])}</b>"]
+    buttons = []
+    if action == "files":
+        lines.append("Состояние файлов и число дневных копий")
+        for name in state_backups.FILES:
+            path = folder / name
+            try:
+                data = state_backups.read_map(path)
+                info = f"{len(data)} записей" if path.exists() else "ещё не создан"
+            except (OSError, state_backups.BackupError):
+                info = "⚠️ ошибка проверки"
+            versions = state_backups.days(path)
+            lines.append(f"<code>{name}</code> – {info}, копий {len(versions)}")
+            if versions:
+                buttons.append(backup_button(chat_id, "Проверить " + name, "versions", folder, name))
+        buttons.append(backup_button(chat_id, "Обновить", "files", folder))
+        buttons.append(backup_button(chat_id, "Все профили", "profiles"))
+        return "\n".join(lines), buttons
+
+    if filename not in state_backups.FILES:
+        raise state_backups.BackupError("Файл не найден")
+    path = folder / filename
+    lines.append(f"<code>{filename}</code>")
+    if action == "versions":
+        lines.append("Проверка содержимого и SHA-256")
+        for version in state_backups.days(path):
+            try:
+                count = state_backups.verify(path, version)
+            except (OSError, state_backups.BackupError):
+                lines.append(f"❌ {version} – копия повреждена или недоступна")
+                continue
+            lines.append(f"✅ {version} – {count} записей")
+            buttons.append(backup_button(chat_id, "Сравнить " + version, "compare", folder, filename, version))
+    elif action == "compare":
+        plan = state_backups.compare(path, day)
+        current = plan.current_count if plan.current_count is not None else "нет исправного файла"
+        lines.extend([f"Сейчас – {current}", f"Копия за {day} – {plan.backup_count}",
+                      f"После восстановления – {len(plan.data)}"])
+        if filename in (state_backups.SENT, "invalid_friends.json", "autoreplied.json"):
+            lines.append("Новые записи сохранятся. Из копии добавятся только отсутствующие ключи.")
+        else:
+            lines.append("Копия заменит рабочие данные. Более поздние изменения могут быть потеряны.")
+        lines.append("Исходный файл сохранится в backups/before_restore. Остановите рассылку этого профиля.")
+        buttons.append(backup_button(chat_id, "Подтвердить восстановление", "restore",
+                                     folder, filename, day, plan.signature))
+        confirm_token = buttons[-1][0]["callback_data"].split(":")[1]
+        buttons.append(backup_button(chat_id, "Отмена", "cancel", confirm_token, folder, filename))
+    elif action == "restore":
+        count = state_backups.restore(path, day, signature)
+        lines.append(f"✅ Восстановлено из копии за {day}. Записей – {count}.")
+    buttons.append(backup_button(chat_id, "К файлам", "files", folder))
+    return "\n".join(lines), buttons
+
+
+def backup_callback(cq, token):
+    msg = cq["message"]
+    chat = msg["chat"]
+    item = _backup_actions.get(token)
+    if (chat.get("type") != "private" or not item or item[1] != chat["id"]
+            or item[0] <= time.monotonic()):
+        answer_callback(cq, "Откройте /backups заново в личном чате", alert=True)
+        return
+    _, chat_id, action, args = _backup_actions.pop(token)
+    if action == "cancel":
+        _backup_actions.pop(args[0], None)
+        action, args = "versions", args[1:]
+    answer_callback(cq)
+    try:
+        if action == "profiles":
+            body, buttons = backups_view(chat_id)
+        else:
+            body, buttons = backup_screen(chat_id, action, *args)
+    except state_backups.BackupError as exc:
+        body, buttons = "⚠️ " + esc(exc), [backup_button(chat_id, "К профилям", "profiles")]
+    except (OSError, RuntimeError) as exc:
+        log.warning("Не удалось обработать копию (%s)", type(exc).__name__)
+        body, buttons = "⚠️ Ошибка доступа к файлам. Повторите /backups.", []
+    edit(chat_id, msg["message_id"], body, buttons)
+
+
 def handle_message(msg: dict) -> None:
     chat = msg.get("chat") or {}
     user = msg.get("from") or {}
@@ -1084,6 +1197,8 @@ def handle_message(msg: dict) -> None:
         send(chat_id, body, buttons)
     elif command == "/status" or text == BTN_STATUS:
         send(chat_id, status_view(), retry_transient=True)
+    elif command == "/backups" or text == BTN_BACKUPS:
+        send(chat_id, *backups_view(chat_id))
     elif command == "/balance" or text == BTN_BALANCE:
         send(chat_id, balance_view())
     elif command == "/renew":
@@ -1109,6 +1224,10 @@ def handle_callback(cq: dict) -> None:
         return
     action, _, rest = (cq.get("data") or "").partition(":")
     token, _, value = rest.partition(":")
+
+    if action == "backup":
+        backup_callback(cq, token)
+        return
 
     if action == "list":
         answer_callback(cq)
@@ -1313,6 +1432,7 @@ def main() -> None:
             {"command": "proxies", "description": "Прокси: сроки и продление"},
             {"command": "checkproxies", "description": "Проверить связь прокси с Telegram"},
             {"command": "status", "description": "Статус send3 и autosenderNoPrem"},
+            {"command": "backups", "description": "Проверка и восстановление резервных копий"},
             {"command": "balance", "description": "Баланс Proxyline"},
             {"command": "renew", "description": "Продлить прокси: /renew ip [ip ...]"},
             {"command": "help", "description": "Что умеет бот"},
