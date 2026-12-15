@@ -845,6 +845,14 @@ def status_view() -> str:
                 f"на связи {latest['accounts_connected']} · отправляли {latest.get('accounts_sending', '?')} · "
                 f"ограничены Telegram {latest.get('accounts_restricted', '?')}"
             )
+        activity = latest.get("account_activity")
+        if isinstance(activity, dict):
+            counters = (
+                ("messages", "реплик"), ("read", "прочтений"), ("reactions", "реакций"),
+                ("joined", "вступлений"), ("requests", "заявок"), ("errors", "ошибок"),
+            )
+            totals = " · ".join(f"{label} {esc(activity.get(key, 0))}" for key, label in counters)
+            lines.append(f"Диалоги и каналы за цикл – {totals}")
         statuses = Counter(a.get("status") for a in latest.get("accounts", []) if isinstance(a, dict))
         if statuses.get("no_proxy_capacity"):
             lines.append(f"⚠️ не хватило прокси: {statuses['no_proxy_capacity']} акк.")

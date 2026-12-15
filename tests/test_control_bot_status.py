@@ -114,6 +114,23 @@ class AutosenderStatusTests(unittest.TestCase):
         self.assertIn('🟢 <b>send3 / основной</b>', status)
         self.assertIn('сессий: 1', status)
         self.assertIn('в последнем цикле работало 1/2', status)
+        self.assertNotIn('Диалоги и каналы', status)
+
+    def test_activity_in_status_is_separate_from_broadcast_counts(self):
+        (self.profile / 'reports').mkdir()
+        (self.profile / 'reports' / 'latest.json').write_text(
+            '{"run_at":"2026-12-01T22:00:00","accounts_connected":4,"accounts_sending":0,'
+            '"account_activity":{"messages":2,"read":3,"reactions":1,"joined":4,"requests":5,"errors":6}}',
+            encoding='utf-8',
+        )
+        with patch.object(bot, 'ROOT_DIR', self.root), patch.object(
+            bot, 'iter_clients', return_value=[('demo', self.profile, {})],
+        ), patch.object(bot, 'autosender_status', return_value=[]):
+            status = bot.status_view()
+
+        self.assertIn('отправляли 0', status)
+        self.assertIn('Диалоги и каналы за цикл – реплик 2 · прочтений 3 · реакций 1', status)
+        self.assertIn('вступлений 4 · заявок 5 · ошибок 6', status)
 
     def test_status_shows_distinct_counters_from_latest_cycle(self):
         (self.profile / 'reports').mkdir()
