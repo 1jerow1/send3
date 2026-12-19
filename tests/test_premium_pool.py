@@ -9,13 +9,16 @@ from contextlib import ExitStack, closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from telethon.errors import FloodWaitError, FrozenMethodInvalidError, PeerFloodError, UsernameNotOccupiedError
+from telethon.errors import UserNotParticipantError, UserPrivacyRestrictedError
+from telethon.tl.functions.channels import InviteToChannelRequest
 from telethon.tl.functions.contacts import ResolveUsernameRequest
+from telethon.tl.functions.messages import AddChatUserRequest
 from telethon.tl.functions.help import GetAppConfigRequest
 from telethon.tl.functions.updates import GetStateRequest
-from telethon.tl.types import InputPeerUser, JsonNumber, JsonObject, JsonObjectValue, User
+from telethon.tl.types import Channel, Chat, ChatPhotoEmpty, InputPeerUser, JsonNumber, JsonObject, JsonObjectValue, User
 
 import clients
 import session_locks
@@ -282,6 +285,152 @@ class PremiumPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.pool)
         self.assertTrue(self.session.exists())
         self.assertEqual(b._load_account_daily(), history)
+
+    def setup_invites(self, names):
+        b = self.broadcast
+        b.INVITEES_PATH.write_text(names, encoding="utf-8-sig")
+        b.FRIENDS_PATH.write_text("@message_only", encoding="utf-8")
+        self.group = Channel(id=8, title="Example", photo=ChatPhotoEmpty(), date=None, megagroup=True)
+        client = AsyncMock(return_value=SimpleNamespace(missing_invitees=[]))
+        client.is_connected = Mock(return_value=True)
+        client.get_entity.side_effect = lambda name: self.group if name == "@examplegroup" else User(id=42)
+        client.get_permissions.side_effect = UserNotParticipantError(None)
+        self.pool[self.name]["client"] = client
+        self.invite_cfg = dict(mode="invite", invite_group="https://t.me/ExampleGroup", quarantine_days=0,
+                               delay_between_messages_seconds=[0, 0])
+        return client
+
+    def invite_report(self):
+        path = self.broadcast.REPORTS_DIR / "latest.json"
+        return json.loads(path.read_text(encoding="utf-8"))["invitations"]
+
+    async def test_invites_isolate_messages_deduplicate_and_restore_after_restart(self):
+        b = self.broadcast
+        client = self.setup_invites("Alice\n@ALICE\n# test\n\n@another_alias")
+        with patch.multiple(b, run_account=AsyncMock(), run_account_activity=AsyncMock()):
+            await b.run_cycle(self.invite_cfg, self.pool, [])
+            b.run_account.assert_not_awaited()
+            b.run_account_activity.assert_not_awaited()
+        client.send_message.assert_not_awaited()
+        client.assert_awaited_once()
+        request = client.await_args.args[0]
+        self.assertIsInstance(request, InviteToChannelRequest)
+        self.assertEqual(request.users[0].id, 42)
+        self.assertEqual(self.invite_report()["total"], 2)
+        self.assertEqual(self.invite_report()["invited"], 1)
+        self.assertEqual(self.invite_report()["remaining"], 0)
+        self.assertFalse(b.SENT_PATH.exists())
+        self.assertFalse(b.INVALID_PATH.exists())
+        self.assertFalse(b.STATE_PATH.exists())
+        b.INVITATIONS_PATH.write_bytes(b"broken")
+        with patch.multiple(b, alert=AsyncMock(), resolve_alert=AsyncMock()):
+            self.assertTrue(await b.maintain_backups())
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        client.assert_awaited_once()
+        self.assertEqual(self.invite_report()["invited"], 0)
+        self.group = Chat(id=8, title="Basic", photo=ChatPhotoEmpty(), participants_count=1, date=None, version=1)
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        self.assertEqual(client.await_count, 2)
+        self.assertIsInstance(client.await_args.args[0], AddChatUserRequest)
+        self.assertEqual(client.await_args.args[0].fwd_limit, 0)
+
+    async def test_invite_history_damage_blocks_only_invite_mode(self):
+        b = self.broadcast
+        b.INVITATIONS_PATH.write_bytes(b"broken")
+        with patch.multiple(b, alert=AsyncMock(), resolve_alert=AsyncMock()):
+            self.assertTrue(await b.maintain_backups())
+            self.assertFalse(await b.maintain_backups(invite_mode=True))
+
+    async def test_invite_limit_and_non_success_results(self):
+        b = self.broadcast
+        client = self.setup_invites("nonexistent\nmember\nprivateuser\nmissing\nnextperson")
+        client.get_entity.side_effect = [self.group, ValueError(), User(id=1), User(id=2), User(id=3)]
+        client.get_permissions.side_effect = [
+            SimpleNamespace(has_left=False, is_banned=False), UserNotParticipantError(None), UserNotParticipantError(None),
+        ]
+        client.side_effect = [UserPrivacyRestrictedError(None), SimpleNamespace(missing_invitees=[object()])]
+        self.invite_cfg["invite_limit_per_day"] = 4
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        self.assertEqual(client.await_count, 2)
+        self.assertEqual(self.invite_report()["already_member"], 1)
+        self.assertEqual(self.invite_report()["invited"], 0)
+        self.assertEqual(self.invite_report()["skipped"], 3)
+        self.assertEqual(self.invite_report()["remaining"], 1)
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        self.assertEqual(client.get_entity.await_count, 5)
+        self.assertEqual(self.invite_report()["invited_today"], 0)
+
+    async def test_invite_private_group_shared_queue_and_day_limit_per_account(self):
+        b = self.broadcast
+        first = self.setup_invites("Alice\nBobby\nCarol")
+        second = AsyncMock(return_value=SimpleNamespace(missing_invitees=[]))
+        second.is_connected = Mock(return_value=True)
+        second.get_permissions.side_effect = UserNotParticipantError(None)
+        private = "https://t.me/+PrivateGroup"
+        self.invite_cfg.update(invite_group=private, invite_limit_per_day=1)
+        for client in (first, second):
+            client.get_entity.side_effect = lambda name: self.group if name == private else User(id=ord(name[1]))
+        self.pool["second"] = {"session_name": "second", "client": second, "proxy": None}
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        self.assertEqual(self.invite_report()["invited"], 2)
+        self.assertEqual(self.invite_report()["remaining"], 1)
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        first.assert_awaited_once()
+        second.assert_awaited_once()
+        self.assertIsNone(self.invite_report()["remaining"])
+        self.assertEqual(self.invite_report()["invited_today"], 2)
+
+    async def test_invite_account_must_have_permission_and_finish_quarantine(self):
+        b = self.broadcast
+        client = self.setup_invites("Alice")
+        await b.run_cycle({**self.invite_cfg, "quarantine_days": 2}, self.pool, [])
+        client.get_entity.assert_not_awaited()
+        client.side_effect = b.ChatWriteForbiddenError(None)
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        self.assertEqual(self.invite_report()["remaining"], 1)
+        self.assertFalse(b.load_json_map(b.INVITATIONS_PATH))
+        self.assertEqual(self.invite_report()["errors"], 1)
+        client.side_effect = None
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        self.assertEqual(self.invite_report()["invited"], 1)
+
+    async def test_invite_flood_pauses_and_keeps_unprocessed_recipient(self):
+        b = self.broadcast
+        client = self.setup_invites("@example_target")
+        client.side_effect = FloodWaitError(None, capture=120)
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        self.assertEqual(b._active_send_pauses()["account"]["reason"], "flood_wait")
+        self.assertFalse(b.load_json_map(b.INVITATIONS_PATH))
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        client.assert_awaited_once()
+
+    async def test_invite_timeout_is_not_retried_or_counted_as_success(self):
+        b = self.broadcast
+        client = self.setup_invites("@example_target")
+        client.side_effect = TimeoutError()
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        self.assertEqual(self.invite_report()["errors"], 1)
+        history = b.load_json_map(b.INVITATIONS_PATH)
+        self.assertEqual(list(history.values())[0]["status"], "unknown")
+        await b.run_cycle(self.invite_cfg, self.pool, [])
+        self.assertEqual(self.invite_report()["invited_today"], 0)
+        client.assert_awaited_once()
+
+    async def test_invalid_mode_group_or_empty_list_never_starts_broadcast(self):
+        b = self.broadcast
+        client = self.setup_invites("@example_target")
+        with patch.object(b, "run_account", new=AsyncMock()) as send:
+            for cfg in ({"mode": "typo"}, {"mode": "invite"}, {**self.invite_cfg, "invite_limit_per_day": -1}):
+                with self.assertRaises(ValueError):
+                    await b.run_cycle(cfg, self.pool, [])
+            self.group.broadcast = True
+            await b.run_cycle(self.invite_cfg, self.pool, [])
+            self.assertEqual(self.invite_report()["errors"], 1)
+            b.INVITEES_PATH.unlink()
+            await b.run_cycle(self.invite_cfg, self.pool, [])
+            self.assertEqual(self.invite_report()["total"], 0)
+            send.assert_not_awaited()
+        client.assert_not_awaited()
 
     async def test_disconnects_frozen_session_during_sending_and_keeps_file(self):
         b = self.broadcast

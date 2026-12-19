@@ -843,10 +843,21 @@ def status_view() -> str:
             )
         lines.append(" · ".join(details))
         if run_at and "accounts_connected" in latest:
+            action = (f"приглашали {latest.get('accounts_inviting', '?')}" if latest.get("mode") == "invite"
+                      else f"отправляли {latest.get('accounts_sending', '?')}")
             lines.append(
                 f"Последний цикл ({run_at.strftime('%d.%m %H:%M')}) – "
-                f"на связи {latest['accounts_connected']} · отправляли {latest.get('accounts_sending', '?')} · "
+                f"на связи {latest['accounts_connected']} · {action} · "
                 f"ограничены Telegram {latest.get('accounts_restricted', '?')}"
+            )
+        invites = latest.get("invitations")
+        if isinstance(invites, dict):
+            remaining = invites.get("remaining")
+            lines.append(
+                f"Приглашения за цикл – добавлено {esc(invites.get('invited', 0))} · "
+                f"уже в группе {esc(invites.get('already_member', 0))} · "
+                f"пропущено {esc(invites.get('skipped', 0))} · ошибок {esc(invites.get('errors', 0))} · "
+                f"осталось {esc(remaining) if remaining is not None else '?'}"
             )
         activity = latest.get("account_activity")
         if isinstance(activity, dict):
@@ -1130,7 +1141,7 @@ def backup_screen(chat_id, action, folder, filename=None, day=None, signature=No
         current = plan.current_count if plan.current_count is not None else "нет исправного файла"
         lines.extend([f"Сейчас – {current}", f"Копия за {day} – {plan.backup_count}",
                       f"После восстановления – {len(plan.data)}"])
-        if filename in (state_backups.SENT, "invalid_friends.json", "autoreplied.json"):
+        if filename in (*state_backups.HISTORIES, "invalid_friends.json", "autoreplied.json"):
             lines.append("Новые записи сохранятся. Из копии добавятся только отсутствующие ключи.")
         else:
             lines.append("Копия заменит рабочие данные. Более поздние изменения могут быть потеряны.")

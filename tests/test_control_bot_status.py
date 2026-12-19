@@ -116,6 +116,20 @@ class AutosenderStatusTests(unittest.TestCase):
         self.assertIn('в последнем цикле работало 1/2', status)
         self.assertNotIn('Диалоги и каналы', status)
 
+    def test_invite_status_shows_unknown_remaining_without_group_access(self):
+        (self.profile / 'reports').mkdir()
+        (self.profile / 'reports' / 'latest.json').write_text(
+            '{"run_at":"2026-12-01T22:00:00","accounts_connected":2,"mode":"invite","accounts_inviting":1,'
+            '"invitations":{"invited":2,"already_member":1,"skipped":3,"errors":1,"remaining":null}}',
+            encoding='utf-8',
+        )
+        with patch.object(bot, 'ROOT_DIR', self.root), patch.object(
+            bot, 'iter_clients', return_value=[('demo', self.profile, {})],
+        ), patch.object(bot, 'autosender_status', return_value=[]):
+            status = bot.status_view()
+        self.assertIn('приглашали 1', status)
+        self.assertIn('добавлено 2 · уже в группе 1 · пропущено 3 · ошибок 1 · осталось ?', status)
+
     def test_activity_in_status_is_separate_from_broadcast_counts(self):
         (self.profile / 'reports').mkdir()
         (self.profile / 'reports' / 'latest.json').write_text(

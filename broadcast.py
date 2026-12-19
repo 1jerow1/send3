@@ -45,6 +45,7 @@ from telethon.tl.types import InputReplyToMessage, JsonNumber, JsonObject, React
 
 import account_activity
 import bot_alerts
+import invitations
 import state_backups
 from bot_alerts import esc, write_json
 from clients import client_arg, client_dir
@@ -121,6 +122,8 @@ sys.excepthook = _log_uncaught
 CONFIG_PATH = BASE_DIR / "config.json"
 PROXIES_PATH = BASE_DIR / "proxies.txt"
 FRIENDS_PATH = BASE_DIR / "friends.txt"
+INVITEES_PATH = BASE_DIR / "invitees.txt"
+INVITATIONS_PATH = BASE_DIR / state_backups.INVITES
 STATE_PATH = BASE_DIR / "state.json"
 SENT_PATH = BASE_DIR / "sent_friends.json"
 # Счётчик отправленных по дням {"YYYY-MM-DD": N} — для отчёта «дней с >5 сообщений».
@@ -284,7 +287,7 @@ def make_autoreply_handler(session_name: str, pool: dict):
                 cfg = load_config()
             except Exception:
                 return  # config.json прямо сейчас правят и он невалиден — пропустим
-            if not event.is_private or event.out:
+            if cfg.get("mode", "message") != "message" or not event.is_private or event.out:
                 return
             sender = await event.get_sender()
             if sender is None or getattr(sender, "bot", False) or getattr(sender, "is_self", False):
@@ -628,10 +631,10 @@ def save_json_map(path: Path, data: dict) -> None:
                 raise ValueError("ожидался JSON-объект")
             state_backups.atomic_bytes(backup, old)
         except (OSError, ValueError, state_backups.BackupError) as e:
-            if path.name == state_backups.SENT:
+            if path.name in state_backups.HISTORIES:
                 raise
             log.warning("Не удалось обновить резервную копию %s: %s", backup.name, e)
-    if path.name == state_backups.SENT:
+    if path.name in state_backups.HISTORIES:
         raw = json.dumps(data, ensure_ascii=False, indent=2).encode()
         state_backups.checkpoint_sent(path, raw, datetime.now().date().isoformat())
         state_backups.atomic_bytes(path, raw)
@@ -887,7 +890,7 @@ def load_friends(path: Path) -> list:
 
     friends = []
     seen = set()
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -1972,6 +1975,8 @@ def make_group_reply_handler(session_name: str):
                 cfg = load_config()
             except Exception:
                 return
+            if cfg.get("mode", "message") != "message":
+                return
             if not cfg.get("group_reply_enabled", True) or not cfg.get("report_chat_invite"):
                 return
             reply_to = event.reply_to_msg_id
@@ -2097,6 +2102,17 @@ async def _try_send_report(client: TelegramClient, session_name: str, invite_lin
         chat = await resolve_report_chat(client, invite_link)
         topics = await ensure_report_topics(client, cfg, session_name, chat)
         topic_id = topics["reports"] if topics else None
+        if cfg.get("mode") == "invite":
+            counts = invitations.today_counts(load_json_map(INVITATIONS_PATH))
+            text = (
+                f"📊 Приглашения за {datetime.now().strftime('%d.%m.%Y')}\n"
+                f"Добавлено в группы: {counts['invited']}\n"
+                f"Уже состояли: {counts['already_member']}\n"
+                f"Результат неизвестен: {counts['unknown']}\n"
+                f"Прочие пропуски: {counts.total() - counts['invited'] - counts['already_member'] - counts['unknown']}"
+            )
+            await send_to_chat(client, chat, text, topic_id)
+            return True
         today_count, all_time_count = count_sent_today()
         min_per_day = int(cfg.get("active_day_min_messages", 5))
         active_days = count_active_days(min_per_day)
@@ -2672,8 +2688,103 @@ async def run_account_activity(cfg: dict, pool: dict, skipped: list) -> dict | N
     return stats
 
 
+async def run_invite_cycle(cfg: dict, pool: dict, skipped: list, target) -> None:
+    names = load_friends(INVITEES_PATH)
+    history = load_json_map(INVITATIONS_PATH)
+    queue = invitations.Queue(names, history, lambda data: save_json_map(INVITATIONS_PATH, data))
+    limit = cfg.get("invite_limit_per_day", 5)
+    delay = cfg.get("delay_between_messages_seconds", [15, 40])
+    timeout = cfg.get("connect_timeout_seconds", 30)
+    results = list(skipped)
+    counts = Counter()
+
+    async def perform(entry, stats):
+        name, client = entry["session_name"], entry["client"]
+        account = account_key(name)
+        if not names:
+            return
+        if no_send_paused_until(name):
+            stats["status"] = "no_send_pause"
+            return
+        day = await get_account_day_index(name)
+        if day < cfg.get("quarantine_days", 2):
+            stats["status"] = "quarantine"
+            return
+        device = await get_device_profile(name)
+        hours = account_hours(cfg, day)
+        if not is_within_active_hours(hours, device):
+            stats["status"] = "quiet_hours"
+            return
+        remaining = limit - queue.used[account]
+        if remaining <= 0:
+            stats["status"] = "window_limit"
+            return
+        try:
+            async with asyncio.timeout(timeout):
+                await ensure_connected(client, name)
+                group = await invitations.resolve_group(client, target)
+            queue.select_group(group)
+            for index in range(remaining):
+                if not queue.pending:
+                    break
+                if index:
+                    await asyncio.sleep(random.uniform(*delay))
+                if not queue.pending or no_send_paused_until(name) or not is_within_active_hours(hours, device):
+                    break
+                recipient = queue.pending.popleft()
+                async with asyncio.timeout(timeout):
+                    outcome = await queue.process(client, group, recipient, account)
+                counts[outcome] += 1
+                if outcome == "invited":
+                    stats["invited_this_run"] += 1
+        except (FloodWaitError, PeerFloodError) as exc:
+            if isinstance(exc, FloodWaitError):
+                reason, duration = "flood_wait", (exc.seconds + 1) / 3600
+            else:
+                reason, duration = "peer_flood", cfg.get("no_send_pause_hours", 24)
+                stats["peer_flood_events"] += 1
+            until = await set_no_send_pause(name, duration, reason=reason)
+            stats.update(status=reason, errors=1, paused_until=until.isoformat(timespec="seconds"))
+            log.warning("[%s] Приглашения на паузе до %s (%s)", name, until, reason)
+        except (FrozenMethodInvalidError, *REVOKED_SESSION_ERRORS) as exc:
+            frozen = isinstance(exc, FrozenMethodInvalidError)
+            stats.update(status="frozen" if frozen else "auth_revoked", errors=1)
+            await _drop_from_pool(pool, name, delete_session=not frozen)
+        except (RPCError, ValueError, TimeoutError, ConnectionError) as exc:
+            stats.update(status="invite_error", errors=1, error_detail=type(exc).__name__)
+            log.error("[%s] Приглашения остановлены (%s). Проверьте группу и права аккаунта.",
+                      name, type(exc).__name__)
+
+    if not names:
+        log.warning("Список приглашений пуст или отсутствует (%s)", INVITEES_PATH.name)
+    async with asyncio.TaskGroup() as tasks:
+        for name in sorted(pool):
+            entry = pool[name]
+            stats = skipped_account_stats({**entry, "status": "ok"})
+            stats["invited_this_run"] = 0
+            results.append(stats)
+            tasks.create_task(perform(entry, stats))
+
+    # Без доступа к группе нельзя сопоставить список с её историей.
+    remaining = None if names and history else len(names)
+    if queue.prefix:
+        remaining = sum(queue.prefix + name.lower() not in history for name in names)
+    summary = {
+        "total": len(names), "remaining": remaining, "invited": counts["invited"],
+        "already_member": counts["already_member"],
+        "skipped": counts.total() - counts["invited"] - counts["already_member"],
+        "errors": sum(row["errors"] for row in results),
+        "invited_today": invitations.today_counts(history)["invited"],
+    }
+    write_report(results, pool, invites=summary)
+
+
 async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
     """Один проход рассылки по уже подключённым аккаунтам из пула."""
+    target = invitations.target(cfg)
+    if target is not None:
+        await run_invite_cycle(cfg, pool, skipped, target)
+        return
     # До фильтра по sent_friends.json: прерванная отправка прошлого процесса
     # должна попасть в «уже отправлено» раньше, чем друзей разделят по аккаунтам.
     await recover_inflight()
@@ -2794,7 +2905,7 @@ async def run_cycle(cfg: dict, pool: dict, skipped: list) -> None:
     write_report(results + skipped, pool, activity)
 
 
-def write_report(results: list, pool: dict, activity: dict | None = None) -> None:
+def write_report(results: list, pool: dict, activity: dict | None = None, *, invites=None) -> None:
     # window_limit / quarantine / quiet_hours — аккаунт полностью жив (на связи,
     # автоответ работает), просто в этом цикле осознанно не слал: упёрся в
     # 12-часовой лимит, ещё не отбыл карантин, или сейчас его тихие часы.
@@ -2831,6 +2942,10 @@ def write_report(results: list, pool: dict, activity: dict | None = None) -> Non
         "accounts": results,
     }
 
+    if invites is not None:
+        report["accounts_inviting"] = sum(r.get("invited_this_run", 0) > 0 for r in results)
+        report["mode"] = "invite"
+        report["invitations"] = invites
     if activity is not None:
         report["account_activity"] = activity
 
@@ -2841,12 +2956,16 @@ def write_report(results: list, pool: dict, activity: dict | None = None) -> Non
 
     log.info("=== ОТЧЁТ ===")
     log.info("Аккаунтов работало: %s/%s", accounts_working, report["accounts_total"])
-    log.info("Разослано за этот запуск: %s", total_sent_this_run)
-    log.info("Разослано всего за всё время: %s", report["recipients_sent_all_time"])
+    if invites is not None:
+        log.info("Приглашения за цикл: %s", invites)
+    else:
+        log.info("Разослано за этот запуск: %s", total_sent_this_run)
+        log.info("Разослано всего за всё время: %s", report["recipients_sent_all_time"])
     for r in results:
         log.info(
-            "  [%s] статус=%s отправлено=%s ошибок=%s",
-            r["session_name"], r["status"], r["sent_this_run"], r["errors"],
+            "  [%s] статус=%s %s=%s ошибок=%s",
+            r["session_name"], r["status"], "добавлено" if invites is not None else "отправлено",
+            r.get("invited_this_run", r["sent_this_run"]), r["errors"],
         )
     log.info("Отчёт сохранён: %s", report_path)
 
@@ -2931,7 +3050,7 @@ def no_working_text(skipped: list) -> str:
     return "\n".join(lines)
 
 
-async def maintain_backups() -> bool:
+async def maintain_backups(*, invite_mode: bool = False) -> bool:
     """Выполняется до подключения сессий и обработки получателей каждого клиента."""
     today = datetime.now().date().isoformat()
     problems = []
@@ -2954,7 +3073,10 @@ async def maintain_backups() -> bool:
     if problems:
         await alert("⚠️ Проверьте /backups. Проблемные файлы – " + esc(", ".join(problems)),
                     key="backup_error", cooldown_hours=24, fingerprint=problems)
-        if set(problems) - {"account_activity.json", "autoreplied.json"}:
+        optional = {"account_activity.json", "autoreplied.json"}
+        if not invite_mode:
+            optional.add(state_backups.INVITES)
+        if set(problems) - optional:
             log.error("Рассылка приостановлена до восстановления (%s)", ", ".join(problems))
             return False
     else:
@@ -2977,12 +3099,14 @@ async def main() -> None:
             interval = 60
             try:
                 cfg = load_config()
-                if not await maintain_backups():
+                invite_mode = invitations.target(cfg) is not None
+                if not await maintain_backups(invite_mode=invite_mode):
                     await asyncio.sleep(interval)
                     continue
                 # До sync_pool: освободившееся место на прокси достанется
                 # аккаунтам, ждущим прокси, уже в этом же цикле.
-                await delete_idle_sessions(cfg, pool)
+                if not invite_mode:
+                    await delete_idle_sessions(cfg, pool)
                 skipped = await sync_pool(cfg, pool)
                 working = [pool[name] for name in sorted(pool)]
                 # Отчёт проверяем и до рассылки: если прошлый цикл затянулся за
@@ -2996,7 +3120,10 @@ async def main() -> None:
                 else:
                     log.warning("Нет ни одного рабочего аккаунта — рассылка невозможна")
                     await alert(no_working_text(skipped), key="no_working", cooldown_hours=6)
-                    write_report(skipped, pool)
+                    if invite_mode:
+                        await run_cycle(cfg, pool, skipped)
+                    else:
+                        write_report(skipped, pool)
                 if working and report_due(cfg):
                     await send_daily_report(cfg, working)
                 if working:
@@ -3008,10 +3135,7 @@ async def main() -> None:
                     f"💥 <b>Ошибка в цикле рассылки</b> (работа продолжается):\n<code>{esc(repr(e)[:500])}</code>",
                     key="cycle_error", cooldown_hours=1, fingerprint=repr(e)[:200],
                 )
-            log.info(
-                "Цикл завершён, следующий запуск через %s сек "
-                "(аккаунты на связи, автоответ активен)", interval,
-            )
+            log.info("Цикл завершён, следующий запуск через %s сек", interval)
             await asyncio.sleep(interval)
     finally:
         for name in list(pool):

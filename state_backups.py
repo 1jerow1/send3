@@ -12,7 +12,9 @@ from zipfile import ZIP_STORED, BadZipFile, ZipFile
 from session_locks import process_lock
 
 SENT = "sent_friends.json"
-FILES = (SENT, "state.json", "warmup_state.json", "invalid_friends.json",
+INVITES = "invitations.json"
+HISTORIES = (SENT, INVITES)
+FILES = (*HISTORIES, "state.json", "warmup_state.json", "invalid_friends.json",
          "no_send_pause.json", "autoreplied.json", "account_activity.json")
 KEEP_DAYS = 7
 
@@ -51,6 +53,10 @@ def validate(name: str, data: dict) -> None:
                 raise ValueError
             if name == SENT:
                 ok = _timestamp(row["sent_at"]) and isinstance(row["account"], str) and row["account"]
+            elif name == INVITES:
+                ok = (_timestamp(row["at"]) and isinstance(row["account"], str) and row["account"]
+                      and isinstance(row["status"], str) and row["status"]
+                      and (row["user_id"] is None or _count(row["user_id"])))
             elif name == "state.json":
                 ok = _timestamp(row["window_start"]) and _count(row["sent"])
             elif name == "warmup_state.json":
@@ -179,9 +185,9 @@ def _prune(path: Path) -> None:
 
 
 def _head(path: Path) -> Path:
-    if path.name != SENT:
+    if path.name not in HISTORIES:
         raise BackupError("Неверное имя файла истории")
-    return _folder(path) / "sent_friends.sha256"
+    return _folder(path) / (path.stem + ".sha256")
 
 
 def checkpoint_sent(path: Path, raw: bytes, day: str) -> None:
@@ -194,7 +200,7 @@ def checkpoint_sent(path: Path, raw: bytes, day: str) -> None:
 
 
 def check_history(path: Path, raw: bytes) -> None:
-    if path.name != SENT:
+    if path.name not in HISTORIES:
         return
     head = _head(path)
     if not head.exists():
@@ -212,7 +218,7 @@ def read_map(path: Path) -> dict:
         data = decode(path.name, raw)
         check_history(path, raw)
         return data
-    if (path.name == SENT and _head(path).exists()) or days(path) or path.with_name(path.name + ".bak").exists():
+    if (path.name in HISTORIES and _head(path).exists()) or days(path) or path.with_name(path.name + ".bak").exists():
         raise BackupError(f"{path.name} – основной файл отсутствует")
     return {}
 
@@ -228,12 +234,12 @@ def protect(path: Path, day: str) -> None:
     check_history(path, raw)
     if target.exists():
         try:
-            if _unpack(target, path.name) == raw and (path.name != SENT or _head(path).exists()):
+            if _unpack(target, path.name) == raw and (path.name not in HISTORIES or _head(path).exists()):
                 _prune(path)
                 return
         except BackupError:
             pass
-    if path.name == SENT:
+    if path.name in HISTORIES:
         checkpoint_sent(path, raw, day)
         return
     else:
@@ -267,7 +273,7 @@ def repair(path: Path) -> str:
             pass
         else:
             raise BackupError("Рабочий файл читается, автоматическая замена запрещена")
-    if path.name != SENT:
+    if path.name not in HISTORIES:
         backup = path.with_name(path.name + ".bak")
         if not backup.is_file() or path.name in ("autoreplied.json", "account_activity.json"):
             raise BackupError("Требуется выбор копии через /backups")
@@ -322,7 +328,7 @@ def compare(path: Path, day: str) -> Comparison:
         current = decode(path.name, original) if original is not None else None
     except BackupError:
         current = None
-    if path.name == SENT:
+    if path.name in HISTORIES:
         # Вернуть старую копию можно только вместе с последней известной историей.
         if not _head(path).is_file():
             raise BackupError("Нет подтверждения полноты истории. Восстановление запрещено")
@@ -346,7 +352,7 @@ def restore(path: Path, day: str, signature: str) -> int:
                 raise BackupError("Данные изменились. Сравните копии заново")
             _preserve(path)
             raw = json.dumps(plan.data, ensure_ascii=False, indent=2).encode()
-            if path.name == SENT:
+            if path.name in HISTORIES:
                 checkpoint_sent(path, raw, date.today().isoformat())
             atomic_bytes(path, raw)
             return len(plan.data)

@@ -71,13 +71,14 @@ def main() -> None:
     shutil.copy2(source_config, target / "config.json")
     (target / "proxies.txt").write_text(PROXIES_TXT, encoding="utf-8")
     (target / "friends.txt").write_text("", encoding="utf-8")
+    (target / "invitees.txt").write_text("", encoding="utf-8")
     write_start_bat(target, args.name)
 
     print(f"Клиент создан: {target}")
     print("Дальше:")
     print(f"  1. config.json - поправь api_id/api_hash, messages, autoreply_text, report_chat_invite (сейчас скопирован из {source_config})")
     print("  2. proxies.txt - прокси клиента")
-    print("  3. friends.txt - кому рассылать")
+    print("  3. friends.txt – кому рассылать, либо invitees.txt – кого добавить в группу (mode=invite, invite_group)")
     print("  4. accounts/   - папки tdata (или готовые .session в sessions/)")
     print(f"  5. запуск: {target / 'start.bat'}")
 
